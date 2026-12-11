@@ -1,0 +1,5887 @@
+---
+title: "MLB Player Evaluation"
+format: 
+  html:
+    toc: true
+    embed-resources: true
+editor: visual
+engine: knitr
+---
+
+```{r}
+library(baseballr)
+library(Lahman)
+library(readxl)
+library(tidyverse)
+library(janitor)
+library(stringi)
+library(tidymodels)
+```
+
+# Data Collection
+
+## Read In Fangraphs Data
+
+```{r}
+
+years = 2002:2026
+
+hitters <- map_dfr(
+  years,
+  ~ fg_batter_leaders(
+      startseason = .x,
+      endseason = .x,
+      qual = 0  ))
+
+hitters <- hitters |>
+  filter(PA >= 100)
+
+
+pitchers <- map_dfr(
+  years,
+  ~ fg_pitcher_leaders(
+      startseason = .x,
+      endseason = .x,
+      qual = 0))
+
+pitchers <- pitchers |>
+  filter(IP >= 30)
+```
+
+## Read In Contract Data (Cot's)
+
+```{r}
+
+# Free-agent seasons used in the project
+fa_years <- 2016:2026
+
+
+# Function to read each year's sheet
+# 2016-2018 have headers on a different row than 2019-2026
+read_fa_year <- function(year) {
+              skip_rows <- ifelse(year <= 2018, 11, 12)
+              read_excel(
+                "/Users/alexlunney/Desktop/STAT 6341(Sports)/MLB-Free Agency 1991-2026.xlsx",
+                sheet = as.character(year),
+                skip = skip_rows,
+                col_types = "text") |>
+                mutate(fa_year = year)}
+
+
+# Read all 2016-2026 sheets and combine them into one dataset
+fa_contracts <- map_dfr(
+                  fa_years,
+                  read_fa_year)
+
+
+# Find the different Age columns used across yearly sheets
+age_cols <- names(fa_contracts)[str_detect(names(fa_contracts), "^Age")]
+
+
+# Combine the different Age columns into one Age column
+fa_contracts <- fa_contracts |>
+              mutate(
+                      Age = coalesce(!!!syms(age_cols))) |>
+                      select(-all_of(setdiff(age_cols, "Age")))
+
+
+# Clean column names and contract data
+fa_contracts <- fa_contracts |>
+  clean_names() |> # Convert column names to lowercase snake_case
+  mutate( # Convert variables that were originally imported as text
+          age = as.numeric(age),
+          years = as.numeric(years),
+          guarantee = suppressWarnings(parse_number(guarantee)),
+          aav = parse_number(aav),
+          fa_year = as.numeric(fa_year)) |>
+  # Remove non-player rows and players without age information
+  filter(!is.na(age)) |>
+  # Remove retired players and players who did not play
+  filter(!new_club %in% c("retired", "dnp")) |>
+  # Keep only contracts with a reported AAV
+  filter(!is.na(aav))
+```
+
+## Clean Stats
+
+```{r}
+# Select and Clean Hitter Statistics
+
+hitter_vars <- c(
+
+  # Player information
+  "playerid", "PlayerName", "PlayerNameRoute",
+  "Season", "Age", "team_name", "position", "Bats",
+
+  # Playing time
+  "G", "PA",
+
+  # Traditional statistics
+  "HR", "SB", "AVG",
+
+  # Advanced offensive statistics
+  "ISO", "BABIP", "wRC_plus",
+  "BB_pct", "K_pct",
+
+  # Batted-ball statistics
+  "GB_pct", "LD_pct", "HR_FB", "Hard_pct",
+
+  # Plate discipline
+  "O-Swing_pct", "Z-Contact_pct",
+  "SwStr_pct", "Swing_pct",
+
+  # Player value and speed
+  "WAR", "Offense", "Defense", "BaseRunning", "Spd"
+)
+
+hitters_clean <- hitters |>
+  select(all_of(hitter_vars)) |>
+  clean_names()
+
+
+# Select and Clean Pitcher Statistics
+
+pitcher_vars <- c(
+
+  # Player information
+  "playerid", "PlayerName", "PlayerNameRoute",
+  "Season", "Age", "team_name", "Throws",
+
+  # Playing time and role
+  "G", "IP", "Start_IP", "SV", "HLD",
+
+  # Traditional statistics
+  "ERA", "WHIP", "HR",
+
+  # Advanced pitching statistics
+  "FIP", "SIERA",
+  "K_pct", "BB_pct",
+
+  # Batted-ball statistics
+  "BABIP", "LOB_pct", "GB_pct", "HR_FB",
+
+  # Plate discipline
+  "SwStr_pct", "O-Swing_pct", "Z-Contact_pct",
+
+  # Player value
+  "WAR"
+)
+
+pitchers_clean <- pitchers |>
+  select(all_of(pitcher_vars)) |>
+  clean_names() |>
+  mutate(
+    # Calculate the proportion of innings pitched as a starter
+    start_ip = replace_na(start_ip, 0),
+    start_share = start_ip / ip
+  ) |>
+  # Remove starting innings after calculating starting share
+  select(-start_ip)
+
+
+
+
+dim(hitters_clean)
+dim(pitchers_clean)
+
+names(hitters_clean)
+names(pitchers_clean)
+```
+
+## Feauture Enginnering
+
+```{r}
+
+
+build_features <- function(df, weight_var, rate_vars,
+                           mean_vars = character()) {
+
+  # Remove shortened 2020 season and adjust season index
+  df <- df |>
+    filter(season != 2020) |>
+    mutate(
+      season_idx = if_else(season > 2020, season - 1, season)
+    )
+
+  # Ensure one observation per player-season
+  stopifnot(
+    !anyDuplicated(df[c("playerid", "season_idx")])
+  )
+
+  # Statistics for which historical features will be created
+  lag_vars <- c(rate_vars, mean_vars)
+
+
+  # Three-year historical averages
+
+  window <- df |>
+    mutate(wt = .data[[weight_var]]) |>
+    select(playerid, season_idx, wt, all_of(lag_vars)) |>
+    expand_grid(back = 0:2) |>
+    mutate(base_idx = season_idx + back) |>
+    group_by(playerid, base_idx) |>
+    summarise(
+
+      # Weight rate statistics by PA or IP
+      across(
+        all_of(rate_vars),
+        ~ weighted.mean(.x, wt, na.rm = TRUE),
+        .names = "{.col}_3yr"
+      ),
+
+      # Arithmetic averages for cumulative performance metrics
+      across(
+        all_of(mean_vars),
+        ~ mean(.x, na.rm = TRUE),
+        .names = "{.col}_3yr"
+      ),
+
+      # Total playing time and observed seasons in the window
+      playing_time_3yr = sum(wt),
+      n_seasons = n(),
+
+      .groups = "drop"
+    ) |>
+    rename(season_idx = base_idx)
+
+
+  #  Function to shift statistics across seasons 
+
+  shift_features <- function(k, variables, suffix) {
+
+    df |>
+      select(playerid, season_idx, all_of(variables)) |>
+      mutate(season_idx = season_idx - k) |>
+      rename_with(
+        ~ paste0(.x, suffix),
+        all_of(variables)
+      )
+  }
+
+
+  #  Combine historical predictors and future outcomes 
+
+  df |>
+    left_join(window, by = c("playerid", "season_idx")) |>
+
+    # Previous-season performance
+    left_join(
+      shift_features(-1, c("war", lag_vars), "_lag1"),
+      by = c("playerid", "season_idx")
+    ) |>
+
+    # Performance two seasons earlier
+    left_join(
+      shift_features(-2, c("war", lag_vars), "_lag2"),
+      by = c("playerid", "season_idx")
+    ) |>
+
+    # Future WAR outcomes
+    left_join(
+      shift_features(1, "war", "_next1"),
+      by = c("playerid", "season_idx")
+    ) |>
+    left_join(
+      shift_features(2, "war", "_next2"),
+      by = c("playerid", "season_idx")
+    ) |>
+    left_join(
+      shift_features(3, "war", "_next3"),
+      by = c("playerid", "season_idx")
+    ) |>
+
+    # Average WAR across available seasons
+    mutate(
+      war_3yr = rowMeans(
+        pick(war, war_lag1, war_lag2),
+        na.rm = TRUE
+      )
+    )
+}
+
+
+# Hitter Feature Engineering
+
+hitter_rate_vars <- c(
+  "avg", "iso", "babip", "w_rc_plus",
+  "bb_pct", "k_pct",
+  "gb_pct", "ld_pct", "hr_fb", "hard_pct",
+  "o_swing_pct", "z_contact_pct",
+  "sw_str_pct", "swing_pct", "spd"
+)
+
+hitter_mean_vars <- c(
+  "offense", "defense", "base_running"
+)
+
+hitter_model_data <- hitters_clean |>
+
+  # Remove pitcher-only batting observations
+  filter(position != "P") |>
+
+  build_features(
+    weight_var = "pa",
+    rate_vars = hitter_rate_vars,
+    mean_vars = hitter_mean_vars
+  ) |>
+
+
+  mutate(
+    pos_c  = as.integer(str_detect(position, "C")),
+    pos_1b = as.integer(str_detect(position, "1B")),
+    pos_2b = as.integer(str_detect(position, "2B")),
+    pos_3b = as.integer(str_detect(position, "3B")),
+    pos_ss = as.integer(str_detect(position, "SS")),
+    pos_of = as.integer(str_detect(position, "OF")),
+    pos_dh = as.integer(str_detect(position, "DH"))
+  )
+
+
+
+
+pitcher_rate_vars <- c(
+  "era", "whip", "fip", "siera",
+  "k_pct", "bb_pct",
+  "babip", "lob_pct", "gb_pct", "hr_fb",
+  "sw_str_pct", "o_swing_pct", "z_contact_pct",
+  "start_share"
+)
+
+pitcher_model_data <- pitchers_clean |>
+  build_features(
+    weight_var = "ip",
+    rate_vars = pitcher_rate_vars
+  )
+
+
+
+
+dim(hitter_model_data)
+dim(pitcher_model_data)
+
+hitter_model_data |>
+  summarise(
+    across(starts_with("war_next"), ~ sum(!is.na(.x)))
+  )
+
+pitcher_model_data |>
+  summarise(
+    across(starts_with("war_next"), ~ sum(!is.na(.x)))
+  )
+```
+
+## Standardize Names, Contracts, and Join Stats
+
+```{r}
+# Match contracts to player stats
+
+# 1. Name standardization 
+# Removes accents, lowercases, strips punctuation and extra spaces
+clean_name <- function(x) {
+  x |>
+    stri_trans_general("Latin-ASCII") |>
+    str_to_lower() |>
+    str_replace_all("[^a-z0-9 ]", "") |>
+    str_squish()
+}
+
+# Known spelling differences: Cot's name = FanGraphs name
+name_fixes <- c(
+  # Hitters
+  "jp realmuto"       = "jt realmuto",
+  "kike hernandez"    = "enrique hernandez",
+  "steven souza"      = "steven souza jr",
+  # Pitchers
+  "davis wade"        = "wade davis",
+  "cc sabatha"        = "cc sabathia",
+  "michael fiers"     = "mike fiers",
+  "kluber corey"      = "corey kluber",
+  "vincent velasquez" = "vince velasquez",
+  "dustin magowan"    = "dustin mcgowan",
+  "matt boyd"         = "matthew boyd",
+  "daniel coulombe"   = "danny coulombe",
+  "jhoulys chachin"   = "jhoulys chacin"
+)
+
+
+# ---- 2. Prepare contracts ----
+fa_contracts <- fa_contracts |>
+  mutate(
+    # "Last, First" -> "First Last", then standardize
+    player_match = str_replace(player, "^([^,]+),\\s*(.+)$", "\\2 \\1") |> clean_name(),
+    # Apply known spelling fixes
+    player_match = coalesce(unname(name_fixes[player_match]), player_match),
+    # Cot's marks pitchers with RHP/LHP
+    player_type  = if_else(str_detect(str_to_lower(posn), "rhp|lhp"), "Pitcher", "Hitter"),
+    # Season before the contract, skipping 2020
+    base_season  = if_else(fa_year - 1 == 2020, 2019, fa_year - 1)
+  ) |>
+  # Two-way player: excluded
+  filter(player_match != "shohei ohtani")
+
+hitter_contracts  <- fa_contracts |> filter(player_type == "Hitter")
+pitcher_contracts <- fa_contracts |> filter(player_type == "Pitcher")
+
+
+# ---- 3. Match each contract to the player's base-season row ----
+match_contracts <- function(contracts, model_data) {
+  contracts |>
+    inner_join(
+      model_data |> mutate(player_match = clean_name(player_name_route)),
+      by = c("player_match", "base_season" = "season"),
+      suffix = c("_contract", "_fg"),
+      relationship = "many-to-many"          # same-name players handled next
+    ) |>
+    # Cot's age is as of the contract season; FanGraphs age is as of the base season
+    mutate(age_gap = abs(age_contract - (age_fg + fa_year - base_season))) |>
+    # If two same-name players played that season, keep the one whose age fits
+    group_by(player, fa_year) |>
+    slice_min(age_gap, n = 1, with_ties = FALSE) |>
+    ungroup()
+}
+
+hitter_contract_model  <- match_contracts(hitter_contracts,  hitter_model_data)
+pitcher_contract_model <- match_contracts(pitcher_contracts, pitcher_model_data)
+
+
+# ---- 4. Checks ----
+
+# (a) Possible wrong-person matches: review these by hand (ideally 0 rows)
+hitter_contract_model  |> filter(age_gap > 1) |> select(player, fa_year, playerid, age_contract, age_fg)
+pitcher_contract_model |> filter(age_gap > 1) |> select(player, fa_year, playerid, age_contract, age_fg)
+
+# (b) Why contracts didn't match
+unmatched_reasons <- function(contracts, matched, model_data) {
+  fg_names <- unique(clean_name(model_data$player_name_route))
+  contracts |>
+    anti_join(matched, by = c("player", "fa_year")) |>
+    mutate(reason = if_else(player_match %in% fg_names,
+                            "didn't qualify in base season",
+                            "name not found in FanGraphs"))
+}
+
+hitter_unmatched  <- unmatched_reasons(hitter_contracts,  hitter_contract_model,  hitter_model_data)
+pitcher_unmatched <- unmatched_reasons(pitcher_contracts, pitcher_contract_model, pitcher_model_data)
+
+hitter_unmatched  |> count(reason)
+pitcher_unmatched |> count(reason)
+
+# Names to look at: possible new spelling fixes
+hitter_unmatched  |> filter(reason == "name not found in FanGraphs") |> select(player, fa_year, player_match)
+pitcher_unmatched |> filter(reason == "name not found in FanGraphs") |> select(player, fa_year, player_match)
+
+# (c) Totals
+tibble(
+  type      = c("Hitters", "Pitchers"),
+  contracts = c(nrow(hitter_contracts), nrow(pitcher_contracts)),
+  matched   = c(nrow(hitter_contract_model), nrow(pitcher_contract_model))
+)
+```
+
+## Save Finalized data Sets
+
+```{r}
+# Save finalized datasets for WAR and AAV modeling
+saveRDS(
+  list(
+    hitter_model_data = hitter_model_data,
+    pitcher_model_data = pitcher_model_data,
+    hitter_contract_model = hitter_contract_model,
+    pitcher_contract_model = pitcher_contract_model
+  ),
+  "model_data_final.rds"
+)
+```
+
+# Read in Finalized Data
+
+```{r}
+
+# Load prepared modeling datasets
+model_data <- readRDS("model_data_final.rds")
+
+hitter_model_data <- model_data$hitter_model_data
+pitcher_model_data <- model_data$pitcher_model_data
+
+hitter_contract_model <- model_data$hitter_contract_model
+pitcher_contract_model <- model_data$pitcher_contract_model
+```
+
+# War Model
+
+## Train/Test/CV Setup
+
+```{r}
+
+
+
+prepare_war_data <- function(data, seasons_ahead,
+                             drop_cols = character(),
+                             cutoff = 2021,
+                             min_train_seasons = 8) {
+
+  # Identify the appropriate future WAR outcome
+  target <- paste0("war_next", seasons_ahead)
+
+
+
+  war_data <- data |>
+
+    # Remove unused WAR outcomes and excluded predictors
+    select(
+      -all_of(setdiff(paste0("war_next", 1:3), target)),
+      -all_of(drop_cols)
+    ) |>
+
+    # Give the outcome a consistent name across all horizons
+    rename(target = all_of(target)) |>
+
+    # Keep observations with known future WAR
+    filter(!is.na(target)) |>
+
+    # Calculate the season in which the outcome occurs
+    mutate(
+      target_idx = season_idx + seasons_ahead,
+
+      # Convert adjusted season index back to calendar year
+      target_season = if_else(
+        target_idx >= 2020,
+        target_idx + 1,
+        target_idx
+      )
+    ) |>
+
+    # Arrange observations chronologically
+    arrange(season_idx, playerid)
+
+
+
+  # Training outcomes must be observable by the end of 2021
+  war_train <- war_data |>
+    filter(target_season <= cutoff)
+
+  # Testing predictions originate from the end of 2021 onward
+  war_test <- war_data |>
+    filter(season >= cutoff)
+
+
+
+  # Identify potential validation seasons
+  validation_years <- sort(unique(war_train$season_idx))
+
+  # Training outcomes must be known at the forecast date
+  validation_years <- validation_years[
+    map_lgl(
+      validation_years,
+      function(year) {
+
+        n_distinct(
+          war_train$season_idx[
+            war_train$target_idx <= year
+          ]
+        ) >= min_train_seasons
+
+      }
+    )
+  ]
+
+
+  # Create chronological resampling folds
+  splits <- map(
+    validation_years,
+    function(year) {
+
+      make_splits(
+        list(
+
+          # Training observations with observable outcomes
+          analysis = which(
+            war_train$target_idx <= year
+          ),
+
+          # Observations originating in the validation season
+          assessment = which(
+            war_train$season_idx == year
+          )
+        ),
+
+        data = war_train
+      )
+    }
+  )
+
+  # Combine individual splits into a tidymodels resampling object
+  folds <- manual_rset(
+    splits = splits,
+    ids = paste0("Fold", seq_along(splits))
+  )
+
+
+  # Return training data, testing data and resampling folds
+  list(
+    train = war_train,
+    test = war_test,
+    folds = folds
+  )
+}
+
+
+# Prepare Hitter Modeling Datasets
+
+hitter_splits <- map(
+  1:3,
+  ~ prepare_war_data(
+    hitter_model_data,
+    seasons_ahead = .x,
+    drop_cols = hitter_drop_cols
+  )
+)
+
+
+# Prepare Pitcher Modeling Datasets
+
+pitcher_splits <- map(
+  1:3,
+  ~ prepare_war_data(
+    pitcher_model_data,
+    seasons_ahead = .x,
+    drop_cols = pitcher_drop_cols
+  )
+)
+
+
+# Verify Training and Testing Splits
+
+summarize_splits <- function(splits, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    tibble(
+      player_type = player_type,
+      horizon = h,
+      train_n = nrow(splits[[h]]$train),
+      test_n = nrow(splits[[h]]$test),
+      last_train_season = max(splits[[h]]$train$season),
+      last_train_outcome = max(splits[[h]]$train$target_season),
+      first_test_season = min(splits[[h]]$test$season),
+      last_test_season = max(splits[[h]]$test$season),
+      cv_folds = nrow(splits[[h]]$folds)
+    )
+  })
+}
+
+split_summary <- bind_rows(
+  summarize_splits(hitter_splits, "Hitter"),
+  summarize_splits(pitcher_splits, "Pitcher")
+)
+
+print(split_summary, width = Inf)
+
+
+# Verify Individual Cross-Validation Folds
+
+summarize_folds <- function(split_data) {
+
+  map_dfr(
+    split_data$folds$splits,
+    function(split) {
+
+      train <- analysis(split)
+      validation <- assessment(split)
+
+      tibble(
+        train_start = min(train$season),
+        train_end = max(train$season),
+        last_train_outcome = max(train$target_season),
+        validation_season = min(validation$season),
+        validation_outcome = min(validation$target_season),
+        train_n = nrow(train),
+        validation_n = nrow(validation)
+      )
+    }
+  )
+}
+
+# Examine the three-year hitter resamples
+summarize_folds(hitter_splits[[3]])
+```
+
+## Linear Regression (baseline)
+
+| Player Type | Seasons Out | CV RMSE | Test RMSE | Test R² |
+|-------------|-------------|---------|-----------|---------|
+| Hitters     | 1           | 1.55    | 1.45      | 0.393   |
+| Hitters     | 2           | 1.63    | 1.58      | 0.310   |
+| Hitters     | 3           | 1.67    | 1.65      | 0.240   |
+| Pitchers    | 1           | 1.11    | 1.07      | 0.367   |
+| Pitchers    | 2           | 1.26    | 1.14      | 0.276   |
+| Pitchers    | 3           | 1.29    | 1.23      | 0.216   |
+
+```{r}
+# Linear Regression Preprocessing Recipe
+
+make_lm_recipe <- function(train_data) {
+
+  recipe(target ~ ., data = train_data) |>
+
+    # Retain identifiers for reference, not prediction
+    update_role(
+      playerid, player_name, player_name_route,
+      team_name, season, season_idx,
+      target_idx, target_season,
+      new_role = "id variable"
+    ) |>
+    # Impute missing numeric predictors using training medians
+    step_impute_median(all_numeric_predictors()) |>
+
+    # Handle missing and previously unseen categories
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+
+    # Encode categorical predictors
+    step_dummy(all_nominal_predictors()) |>
+
+    # Remove predictors with no variation
+    step_zv(all_predictors()) |>
+
+    # Account for nonlinear player aging effects
+    step_ns(age, deg_free = 3) |>
+
+    # Remove exact linear dependencies
+    step_lincomb(all_numeric_predictors()) |>
+
+    # Standardize numeric predictors
+    step_normalize(all_numeric_predictors())
+}
+
+
+# Multiple Linear Regression Model
+
+lm_spec <- linear_reg() |>
+  set_engine("lm") |>
+  set_mode("regression")
+
+
+# Evaluation metrics
+war_metrics <- metric_set(rmse, mae, rsq)
+
+
+# Fit and Evaluate Linear Regression
+
+fit_lm <- function(split_data) {
+
+  # Extract prepared training and testing datasets
+  war_train <- split_data$train
+  war_test <- split_data$test
+  war_folds <- split_data$folds
+
+  # Create preprocessing recipe
+  war_rec <- make_lm_recipe(war_train)
+
+  # Combine recipe and model
+  war_wf <- workflow() |>
+    add_recipe(war_rec) |>
+    add_model(lm_spec)
+
+
+  # Temporal cross-validation 
+
+  cv_results <- fit_resamples(
+    war_wf,
+    resamples = war_folds,
+    metrics = war_metrics,
+    control = control_resamples(save_pred = TRUE)
+  )
+
+
+  # ---- Fit final model on full training data ----
+
+  final_fit <- fit(
+    war_wf,
+    data = war_train
+  )
+
+
+  # ---- Generate test predictions ----
+
+  test_predictions <- war_test |>
+    select(
+      playerid, player_name, season,
+      target_season, target
+    ) |>
+    bind_cols(
+      predict(final_fit, new_data = war_test)
+    )
+
+
+  # ---- Evaluate test performance ----
+
+  test_metrics <- war_metrics(
+    test_predictions,
+    truth = target,
+    estimate = .pred
+  )
+
+
+  # Return all modeling results
+  list(
+    workflow = war_wf,
+    cv_results = cv_results,
+    cv_metrics = collect_metrics(cv_results),
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+# Fit Hitter and Pitcher Models
+
+set.seed(123)
+
+hitter_lm <- map(hitter_splits, fit_lm)
+
+pitcher_lm <- map(pitcher_splits, fit_lm)
+
+
+# Summarize Model Performance
+
+summarize_lm <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    cv <- results[[h]]$cv_metrics |>
+      select(.metric, mean) |>
+      rename(.estimate = mean) |>
+      mutate(dataset = "CV")
+
+    test <- results[[h]]$test_metrics |>
+      select(.metric, .estimate) |>
+      mutate(dataset = "Test")
+
+    bind_rows(cv, test) |>
+      mutate(
+        player_type = player_type,
+        horizon = h,
+        model = "Linear Regression"
+      )
+  })
+}
+
+lm_results <- bind_rows(
+  summarize_lm(hitter_lm, "Hitter"),
+  summarize_lm(pitcher_lm, "Pitcher")
+)
+
+
+# Create performance comparison table
+lm_table <- lm_results |>
+  pivot_wider(
+    names_from = .metric,
+    values_from = .estimate
+  ) |>
+  arrange(player_type, horizon, dataset)
+
+print(lm_table, n = Inf, width = Inf)
+```
+
+## Elastic Net
+
+picked lasso in all but 1...
+
+| Player Type | Seasons Out | CV RMSE | Test RMSE | Test R² |
+|-------------|-------------|---------|-----------|---------|
+| Hitters     | 1           | 1.54    | 1.46      | 0.389   |
+| Hitters     | 2           | 1.62    | 1.58      | 0.308   |
+| Hitters     | 3           | 1.65    | 1.65      | 0.232   |
+| Pitchers    | 1           | 1.10    | 1.07      | 0.369   |
+| Pitchers    | 2           | 1.26    | 1.14      | 0.279   |
+| Pitchers    | 3           | 1.28    | 1.22      | 0.208   |
+
+```{r}
+# Elastic Net Preprocessing Recipe
+
+make_enet_recipe <- function(train_data) {
+
+  recipe(target ~ ., data = train_data) |>
+
+    # Identify nonpredictive variables
+    update_role(
+      playerid, player_name, player_name_route,
+      team_name, season, season_idx,
+      target_idx, target_season,
+      new_role = "id variable"
+    ) |>
+
+    # Handle missing numeric values
+    step_impute_median(all_numeric_predictors()) |>
+
+    # Handle categorical predictors
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+
+    # Remove zero-variance predictors
+    step_zv(all_predictors()) |>
+
+    # Capture nonlinear aging effects
+    step_ns(age, deg_free = 3) |>
+
+    # Standardize predictors before regularization
+    step_normalize(all_numeric_predictors())
+}
+
+
+
+enet_spec <- linear_reg(
+  penalty = tune(),
+  mixture = tune()
+) |>
+  set_engine("glmnet", standardize = FALSE) |>
+  set_mode("regression")
+
+
+
+enet_grid <- expand_grid(
+  penalty = 10^seq(-5, 0, length.out = 30),
+  mixture = c(0, 0.25, 0.50, 0.75, 1)
+)
+
+
+
+
+fit_enet <- function(split_data) {
+
+  # Extract prepared data
+  war_train <- split_data$train
+  war_test <- split_data$test
+  war_folds <- split_data$folds
+
+  # Create preprocessing recipe
+  war_rec <- make_enet_recipe(war_train)
+
+  # Create workflow
+  war_wf <- workflow() |>
+    add_recipe(war_rec) |>
+    add_model(enet_spec)
+
+
+
+  tune_results <- tune_grid(
+    war_wf,
+    resamples = war_folds,
+    grid = enet_grid,
+    metrics = war_metrics,
+    control = control_grid(save_pred = TRUE)
+  )
+
+
+
+  best_params <- select_best(
+    tune_results,
+    metric = "rmse"
+  )
+
+
+  # Extract CV metrics for selected hyperparameters
+  cv_metrics <- collect_metrics(tune_results) |>
+    semi_join(
+      best_params,
+      by = c("penalty", "mixture")
+    )
+
+
+
+  final_wf <- finalize_workflow(
+    war_wf,
+    best_params
+  )
+
+
+  # Fit on the entire training dataset
+  final_fit <- fit(
+    final_wf,
+    data = war_train
+  )
+
+
+
+  test_predictions <- war_test |>
+    select(
+      playerid, player_name, season,
+      target_season, target
+    ) |>
+    bind_cols(
+      predict(final_fit, new_data = war_test)
+    )
+
+
+
+  test_metrics <- war_metrics(
+    test_predictions,
+    truth = target,
+    estimate = .pred
+  )
+
+
+  # Return model results
+  list(
+    tune_results = tune_results,
+    best_params = best_params,
+    cv_metrics = cv_metrics,
+    workflow = final_wf,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+# Fit Hitter and Pitcher Elastic Net Models
+
+set.seed(123)
+
+hitter_enet <- map(hitter_splits, fit_enet)
+
+pitcher_enet <- map(pitcher_splits, fit_enet)
+
+
+# Summarize Optimal Hyperparameters and Performance
+
+summarize_enet <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    result <- results[[h]]
+
+    tibble(
+      player_type = player_type,
+      horizon = h,
+
+      # Optimal tuning parameters
+      penalty = result$best_params$penalty,
+      mixture = result$best_params$mixture,
+
+      # Cross-validation performance
+      cv_rmse = result$cv_metrics$mean[
+        result$cv_metrics$.metric == "rmse"
+      ],
+
+      # Test performance
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  })
+}
+
+enet_table <- bind_rows(
+  summarize_enet(hitter_enet, "Hitter"),
+  summarize_enet(pitcher_enet, "Pitcher")
+)
+
+print(enet_table, n = Inf, width = Inf)
+
+
+# Save Elastic Net Results
+
+saveRDS(
+  list(
+    hitter_enet = hitter_enet,
+    pitcher_enet = pitcher_enet,
+    enet_table = enet_table
+  ),
+  "enet_results_final.rds"
+)
+```
+
+## XGBoost
+
+| Player Type | Seasons Out | CV RMSE | Test RMSE | Test R² |
+|-------------|-------------|---------|-----------|---------|
+| Hitters     | 1           | 1.55    | 1.45      | 0.393   |
+| Hitters     | 2           | 1.64    | 1.60      | 0.293   |
+| Hitters     | 3           | 1.67    | 1.67      | 0.216   |
+| Pitchers    | 1           | 1.12    | 1.08      | 0.366   |
+| Pitchers    | 2           | 1.27    | 1.15      | 0.260   |
+| Pitchers    | 3           | 1.29    | 1.23      | 0.201   |
+
+```{r}
+# XGBoost Preprocessing Recipe
+
+make_xgb_recipe <- function(train_data) {
+
+  recipe(target ~ ., data = train_data) |>
+
+    # Identify nonpredictive variables
+    update_role(
+      playerid, player_name, player_name_route,
+      team_name, season, season_idx,
+      target_idx, target_season,
+      new_role = "id variable"
+    ) |>
+
+    # Handle missing numeric values
+    step_impute_median(all_numeric_predictors()) |>
+
+    # Handle categorical predictors
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+
+    # Remove zero-variance predictors
+    step_zv(all_predictors())
+}
+
+
+
+
+xgb_spec <- boost_tree(
+  trees = 500,
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n = tune()
+) |>
+  set_mode("regression") |>
+  set_engine("xgboost", nthread = 2)
+
+
+
+
+set.seed(123)
+
+xgb_grid <- extract_parameter_set_dials(xgb_spec) |>
+  update(
+    tree_depth = tree_depth(range = c(1L, 6L)),
+    learn_rate = learn_rate(range = c(-2.5, -0.5))
+  ) |>
+  grid_space_filling(
+    size = 20,
+    type = "latin_hypercube"
+  )
+
+
+
+
+fit_xgb <- function(split_data) {
+
+  # Extract prepared datasets and temporal resamples
+  war_train <- split_data$train
+  war_test <- split_data$test
+  war_folds <- split_data$folds
+
+  # Create preprocessing recipe
+  war_rec <- make_xgb_recipe(war_train)
+
+  # Create workflow
+  war_wf <- workflow() |>
+    add_recipe(war_rec) |>
+    add_model(xgb_spec)
+
+
+
+  tune_results <- tune_grid(
+    war_wf,
+    resamples = war_folds,
+    grid = xgb_grid,
+    metrics = war_metrics,
+    control = control_grid(save_pred = TRUE)
+  )
+
+
+
+  best_params <- select_best(
+    tune_results,
+    metric = "rmse"
+  )
+
+  # Extract CV performance of selected model
+  cv_metrics <- collect_metrics(tune_results) |>
+    filter(.config == best_params$.config)
+
+
+
+  final_wf <- finalize_workflow(
+    war_wf,
+    best_params
+  )
+
+  final_fit <- fit(
+    final_wf,
+    data = war_train
+  )
+
+
+  # Generate test predictions 
+
+  test_predictions <- war_test |>
+    select(
+      playerid, player_name, season,
+      target_season, target
+    ) |>
+    bind_cols(
+      predict(final_fit, new_data = war_test)
+    )
+
+
+  #  Evaluate test performance 
+
+  test_metrics <- war_metrics(
+    test_predictions,
+    truth = target,
+    estimate = .pred
+  )
+
+
+  # Return model results
+  list(
+    tune_results = tune_results,
+    best_params = best_params,
+    cv_metrics = cv_metrics,
+    workflow = final_wf,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+
+set.seed(123)
+
+hitter_xgb <- map(hitter_splits, fit_xgb)
+
+pitcher_xgb <- map(pitcher_splits, fit_xgb)
+
+
+
+
+summarize_xgb <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    result <- results[[h]]
+
+    tibble(
+      player_type = player_type,
+      horizon = h,
+
+      # Optimal hyperparameters
+      tree_depth = result$best_params$tree_depth,
+      learn_rate = result$best_params$learn_rate,
+      min_n = result$best_params$min_n,
+
+      # Cross-validation performance
+      cv_rmse = result$cv_metrics$mean[
+        result$cv_metrics$.metric == "rmse"
+      ],
+
+      # Test performance
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  })
+}
+
+xgb_table <- bind_rows(
+  summarize_xgb(hitter_xgb, "Hitter"),
+  summarize_xgb(pitcher_xgb, "Pitcher")
+)
+
+print(xgb_table, n = Inf, width = Inf)
+
+
+
+
+saveRDS(
+  list(
+    hitter_xgb = hitter_xgb,
+    pitcher_xgb = pitcher_xgb,
+    xgb_table = xgb_table
+  ),
+  "xgb_results_final.rds"
+)
+
+```
+
+## Pre training With Lasso - Learned Groups
+
+| Player Type | Seasons Out | CV RMSE | Test RMSE | Test R² |
+|-------------|-------------|---------|-----------|---------|
+| Hitters     | 1           | 1.56    | 1.46      | 0.386   |
+| Hitters     | 2           | 1.65    | 1.60      | 0.289   |
+| Hitters     | 3           | 1.66    | 1.68      | 0.211   |
+| Pitchers    | 1           | 1.12    | 1.07      | 0.371   |
+| Pitchers    | 2           | 1.26    | 1.14      | 0.276   |
+| Pitchers    | 3           | 1.29    | 1.22      | 0.208   |
+
+```{r}
+
+library(ptLasso)
+library(rpart)
+library(glmnet)
+
+
+
+# Variables available to the tree for learning player groups
+hitter_tree_vars <- c(
+  "age", "war", "war_3yr",
+  "playing_time_3yr", "n_seasons",
+  "pos_c", "pos_1b", "pos_2b", "pos_3b",
+  "pos_ss", "pos_of", "pos_dh"
+)
+
+pitcher_tree_vars <- c(
+  "age", "war", "war_3yr",
+  "playing_time_3yr", "n_seasons",
+  "start_share"
+)
+
+
+# Fit Pretrained Lasso
+
+fit_pt_model <- function(analysis_df, tree_vars) {
+
+  # Use the same preprocessing as elastic net
+  pt_rec <- make_enet_recipe(analysis_df)
+
+  rec_prep <- prep(
+    pt_rec,
+    training = analysis_df
+  )
+
+  # Convert predictors into a matrix for ptLasso
+  x_an <- bake(
+    rec_prep,
+    new_data = analysis_df,
+    all_predictors()
+  ) |>
+    as.matrix()
+
+  y_an <- analysis_df$target
+
+
+  # Learn groups using a shallow regression tree
+  tree_data <- analysis_df |>
+    select(target, all_of(tree_vars))
+
+  treefit <- rpart(
+    target ~ .,
+    data = tree_data,
+    control = rpart.control(
+      maxdepth = 2,
+      minbucket = 300
+    )
+  )
+
+
+  # Assign each terminal node a unique group number
+  # Keep the original tree for interpretation
+  group_tree <- treefit
+
+  leaf <- group_tree$frame[, 1] == "<leaf>"
+
+  group_tree$frame[leaf, "yval"] <- 1:sum(leaf)
+
+  groups_an <- as.integer(
+    predict(group_tree, analysis_df)
+  )
+
+  n_groups <- length(unique(groups_an))
+
+
+  # Fall back to ordinary Lasso if no groups are identified
+  if (n_groups < 2) {
+
+    cvfit <- cv.glmnet(
+      x_an,
+      y_an,
+      alpha = 1,
+      nfolds = 5
+    )
+
+    return(list(
+      recipe = rec_prep,
+      tree = treefit,
+      group_tree = group_tree,
+      fit = cvfit,
+      alphahat = NA_real_,
+      n_groups = 1,
+      method = "Lasso"
+    ))
+  }
+
+
+  # Pretrained Lasso with internal cross-validation
+  pt_fit <- cv.ptLasso(
+    x = x_an,
+    y = y_an,
+    groups = groups_an,
+    family = "gaussian",
+    use.case = "inputGroups",
+    type.measure = "mse",
+    nfolds = 5
+  )
+
+
+  # Save all components needed for future predictions
+  list(
+    recipe = rec_prep,
+    tree = treefit,
+    group_tree = group_tree,
+    fit = pt_fit,
+    alphahat = pt_fit$alphahat,
+    n_groups = n_groups,
+    method = "Pretrained Lasso"
+  )
+}
+
+
+
+
+predict_pt_model <- function(model, new_data) {
+
+  # Apply the preprocessing learned from training data
+  x_new <- bake(
+    model$recipe,
+    new_data = new_data,
+    all_predictors()
+  ) |>
+    as.matrix()
+
+
+  # Ordinary Lasso fallback
+  if (model$method == "Lasso") {
+
+    return(
+      as.numeric(
+        predict(
+          model$fit,
+          newx = x_new,
+          s = "lambda.min"
+        )
+      )
+    )
+  }
+
+
+  # Assign new observations to the learned groups
+  groups_new <- as.integer(
+    predict(model$group_tree, new_data)
+  )
+
+
+  # Generate pretrained Lasso predictions
+  as.numeric(
+    predict(
+      model$fit,
+      xtest = x_new,
+      groupstest = groups_new,
+      s = "lambda.min"
+    )$yhatpre
+  )
+}
+
+
+# Temporal CrossValidation and Final Model
+
+fit_pt <- function(split_data, tree_vars) {
+
+  # Reuse the same splits as the previous models
+  war_train <- split_data$train
+  war_test <- split_data$test
+  war_folds <- split_data$folds
+
+
+  # Refit the entire pretraining procedure within each fold
+  # Save out-of-fold predictions for model stacking later
+  cv_predictions <- map2_dfr(
+    war_folds$splits,
+    war_folds$id,
+    function(s, fold_id) {
+
+      analysis_df <- analysis(s)
+      assess_df <- assessment(s)
+
+      model <- fit_pt_model(
+        analysis_df,
+        tree_vars
+      )
+
+      assess_df |>
+        select(
+          playerid,
+          player_name,
+          season,
+          target_season,
+          target
+        ) |>
+        mutate(
+          .pred = predict_pt_model(model, assess_df),
+          id = fold_id
+        )
+    }
+  )
+
+
+  # Calculate performance within each temporal fold
+  cv_metrics <- cv_predictions |>
+    group_by(id) |>
+    war_metrics(
+      truth = target,
+      estimate = .pred
+    ) |>
+    ungroup() |>
+    group_by(.metric, .estimator) |>
+    summarise(
+      mean = mean(.estimate, na.rm = TRUE),
+      n = sum(!is.na(.estimate)),
+      std_err = sd(.estimate, na.rm = TRUE) / sqrt(n),
+      .groups = "drop"
+    )
+
+
+  # Fit the final model using all training observations
+  final_fit <- fit_pt_model(
+    war_train,
+    tree_vars
+  )
+
+
+  # Generate predictions on the held-out test data
+  test_predictions <- war_test |>
+    select(
+      playerid,
+      player_name,
+      season,
+      target_season,
+      target
+    ) |>
+    mutate(
+      .pred = predict_pt_model(final_fit, war_test)
+    )
+
+
+  # Evaluate test performance
+  test_metrics <- war_metrics(
+    test_predictions,
+    truth = target,
+    estimate = .pred
+  )
+
+
+  # Save model and evaluation results
+  list(
+    final_fit = final_fit,
+    cv_predictions = cv_predictions,
+    cv_metrics = cv_metrics,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+# Fit All Six WAR Models
+
+set.seed(123)
+
+
+
+# Hitters: 1, 2, and 3 seasons out
+hitter_pt <- map(
+  hitter_splits,
+  ~ fit_pt(.x, hitter_tree_vars)
+)
+
+# Pitchers: 1, 2, and 3 seasons out
+pitcher_pt <- map(
+  pitcher_splits,
+  ~ fit_pt(.x, pitcher_tree_vars)
+)
+
+
+
+
+saveRDS(
+  list(
+    hitter_pt = hitter_pt,
+    pitcher_pt = pitcher_pt
+  ),
+  "pt_results_final.rds"
+)
+
+
+
+
+summarize_pt <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    result <- results[[h]]
+
+    tibble(
+      player_type = player_type,
+      horizon = h,
+      n_groups = result$final_fit$n_groups,
+      alphahat = result$final_fit$alphahat,
+      cv_rmse = result$cv_metrics$mean[
+        result$cv_metrics$.metric == "rmse"
+      ],
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  })
+}
+
+pt_table <- bind_rows(
+  summarize_pt(hitter_pt, "Hitter"),
+  summarize_pt(pitcher_pt, "Pitcher")
+)
+
+print(pt_table, n = Inf, width = Inf)
+```
+
+```{r}
+
+library(rpart.plot)
+
+par(mfrow = c(1, 2))
+
+rpart.plot(
+  hitter_pt[[1]]$final_fit$tree,
+  main = "Hitters: 1 Season Out"
+)
+
+rpart.plot(
+  pitcher_pt[[1]]$final_fit$tree,
+  main = "Pitchers: 1 Season Out"
+)
+
+par(mfrow = c(1, 1))
+```
+
+## Model Stacking
+
+| Player Type | Seasons Out | Meta CV RMSE | Test RMSE | Test R² |
+|-------------|-------------|--------------|-----------|---------|
+| Hitters     | 1           | 1.51         | 1.44      | 0.401   |
+| Hitters     | 2           | 1.59         | 1.57      | 0.312   |
+| Hitters     | 3           | 1.58         | 1.65      | 0.233   |
+| Pitchers    | 1           | 1.11         | 1.07      | 0.372   |
+| Pitchers    | 2           | 1.26         | 1.13      | 0.281   |
+| Pitchers    | 3           | 1.33         | 1.23      | 0.218   |
+
+| Player Type | Seasons Out | Intercept | Linear | Elastic Net | XGBoost | PT Lasso |
+|-------------|-------------|-----------|--------|-------------|---------|----------|
+| Hitters     | 1           | -0.115    | 0.263  | 0.350       | 0.381   | 0.022    |
+| Hitters     | 2           | -0.186    | 0.342  | 0.418       | 0.274   | 0.000    |
+| Hitters     | 3           | -0.266    | 0.040  | 0.771       | 0.000   | 0.263    |
+| Pitchers    | 1           | -0.039    | 0.079  | 0.629       | 0.193   | 0.079    |
+| Pitchers    | 2           | -0.052    | 0.277  | 0.293       | 0.014   | 0.369    |
+| Pitchers    | 3           | -0.157    | 0.466  | 0.136       | 0.055   | 0.335    |
+
+```{r}
+
+library(tidymodels)
+library(tidyverse)
+library(glmnet)
+
+
+
+stack_models <- c(
+  "lm",
+  "enet",
+  "xgb",
+  "pt"
+)
+
+
+# Extract Out-of-Fold Predictions
+
+get_oof_predictions <- function(predictions, train_data) {
+
+  predictions |>
+    transmute(
+      id,
+      playerid = train_data$playerid[.row],
+      season = train_data$season[.row],
+      target_season = train_data$target_season[.row],
+      target = train_data$target[.row],
+      .pred
+    )
+}
+
+
+# Extract predictions using the selected tuning parameters
+get_tuned_predictions <- function(result, train_data) {
+
+  predictions <- collect_predictions(
+    result$tune_results,
+    parameters = result$best_params |>
+      select(-any_of(".config"))
+  )
+
+  get_oof_predictions(predictions, train_data)
+}
+
+
+# Combine Predictions from All Four Models
+
+combine_stack_predictions <- function(predictions, cv = TRUE) {
+
+  keys <- c(
+    "playerid",
+    "season",
+    "target_season",
+    "target"
+  )
+
+  # Include resample ID for cross-validation predictions
+  if (cv) {
+    keys <- c("id", keys)
+  }
+
+  # Give each model its own prediction column
+  prediction_tables <- imap(
+    predictions,
+    function(data, model_name) {
+
+      data |>
+        select(all_of(keys), .pred) |>
+        rename(!!model_name := .pred)
+    }
+  )
+
+  # Combine predictions using matching observations
+  combined <- reduce(
+    prediction_tables,
+    ~ inner_join(
+      .x, .y,
+      by = keys,
+      relationship = "one-to-one"
+    )
+  )
+
+  # Verify that predictions match across all four models
+  stopifnot(
+    all(map_int(prediction_tables, nrow) == nrow(combined)),
+    all(complete.cases(combined))
+  )
+
+  combined
+}
+
+
+# Estimate Stacking Coefficients Using Lasso
+
+estimate_stack_weights <- function(data) {
+
+  # Candidate model predictions become the predictors
+  x <- data |>
+    select(all_of(stack_models)) |>
+    as.matrix()
+
+  # Actual future WAR becomes the response
+  y <- data$target
+
+  # Fit nonnegative Lasso regression
+  # Internal CV selects the optimal penalty
+  stack_fit <- cv.glmnet(
+    x = x,
+    y = y,
+    family = "gaussian",
+    alpha = 1,
+    lower.limits = 0,
+    nfolds = 5,
+    type.measure = "mse"
+  )
+
+  # Extract coefficients at the optimal penalty
+  coefficients <- as.matrix(
+    coef(stack_fit, s = "lambda.min")
+  )[, 1]
+
+  names(coefficients)[1] <- "intercept"
+
+  coefficients
+}
+
+
+# Generate Stacked Predictions
+
+predict_stack <- function(data, weights) {
+
+  x <- data |>
+    select(all_of(stack_models)) |>
+    as.matrix()
+
+  # Intercept plus weighted candidate predictions
+  as.numeric(
+    weights["intercept"] +
+      x %*% weights[stack_models]
+  )
+}
+
+
+
+
+fit_stack <- function(
+    split_data,
+    lm_result,
+    enet_result,
+    xgb_result,
+    pt_result
+) {
+
+  train_data <- split_data$train
+
+
+ 
+
+  cv_data <- combine_stack_predictions(
+    list(
+      lm = get_oof_predictions(
+        collect_predictions(lm_result$cv_results),
+        train_data
+      ),
+
+      enet = get_tuned_predictions(
+        enet_result,
+        train_data
+      ),
+
+      xgb = get_tuned_predictions(
+        xgb_result,
+        train_data
+      ),
+
+      pt = pt_result$cv_predictions
+    )
+  )
+
+
+  # Temporal Validation of Meta-Learner
+
+  meta_predictions <- map_dfr(
+    sort(unique(cv_data$season)),
+    function(base_season) {
+
+      # Only use previous predictions with observed outcomes
+      meta_train <- cv_data |>
+        filter(
+          season < base_season,
+          target_season <= base_season
+        )
+
+      # Current assessment season
+      meta_assess <- cv_data |>
+        filter(season == base_season)
+
+      # Require at least two earlier assessment seasons
+      if (n_distinct(meta_train$season) < 2) {
+        return(tibble())
+      }
+
+      # Fit the Lasso meta-learner
+      fold_weights <- estimate_stack_weights(meta_train)
+
+      # Generate assessment predictions
+      meta_assess |>
+        mutate(
+          .pred = predict_stack(meta_assess, fold_weights)
+        )
+    }
+  )
+
+
+  # Calculate performance across temporal validation folds
+  meta_metrics <- meta_predictions |>
+    group_by(season) |>
+    war_metrics(
+      truth = target,
+      estimate = .pred
+    ) |>
+    ungroup() |>
+    group_by(.metric, .estimator) |>
+    summarise(
+      mean = mean(.estimate),
+      n = n(),
+      std_err = sd(.estimate) / sqrt(n),
+      .groups = "drop"
+    )
+
+
+
+  # Estimate coefficients using all out-of-fold predictions
+  weights <- estimate_stack_weights(cv_data)
+
+
+  # Combine predictions from the held-out test sets
+  test_data <- combine_stack_predictions(
+    list(
+      lm = lm_result$test_predictions,
+      enet = enet_result$test_predictions,
+      xgb = xgb_result$test_predictions,
+      pt = pt_result$test_predictions
+    ),
+    cv = FALSE
+  )
+
+
+  # Generate final stacked test predictions
+  test_predictions <- test_data |>
+    mutate(
+      .pred = predict_stack(test_data, weights)
+    )
+
+
+  # Evaluate test performance
+  test_metrics <- war_metrics(
+    test_predictions,
+    truth = target,
+    estimate = .pred
+  )
+
+
+  # Return stacking coefficients and evaluation results
+  list(
+    weights = weights,
+    cv_data = cv_data,
+    cv_predictions = meta_predictions,
+    cv_metrics = meta_metrics,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+# Fit All Six Stacked WAR Models
+
+set.seed(123)
+
+# Hitters: 1, 2, and 3 seasons out
+hitter_stack <- map(
+  1:3,
+  ~ fit_stack(
+    hitter_splits[[.x]],
+    hitter_lm[[.x]],
+    hitter_enet[[.x]],
+    hitter_xgb[[.x]],
+    hitter_pt[[.x]]
+  )
+)
+
+
+# Pitchers: 1, 2, and 3 seasons out
+pitcher_stack <- map(
+  1:3,
+  ~ fit_stack(
+    pitcher_splits[[.x]],
+    pitcher_lm[[.x]],
+    pitcher_enet[[.x]],
+    pitcher_xgb[[.x]],
+    pitcher_pt[[.x]]
+  )
+)
+
+
+
+
+summarize_stack <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    result <- results[[h]]
+
+    tibble(
+      player_type = player_type,
+
+      horizon = h,
+
+      meta_cv_folds = n_distinct(
+        result$cv_predictions$season
+      ),
+
+      meta_cv_rmse = result$cv_metrics$mean[
+        result$cv_metrics$.metric == "rmse"
+      ],
+
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  })
+}
+
+
+stack_table <- bind_rows(
+  summarize_stack(hitter_stack, "Hitter"),
+  summarize_stack(pitcher_stack, "Pitcher")
+)
+
+print(stack_table, n = Inf, width = Inf)
+
+
+
+summarize_weights <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    tibble(
+      player_type = player_type,
+      horizon = h,
+      model = names(results[[h]]$weights),
+      weight = as.numeric(results[[h]]$weights)
+    )
+  })
+}
+
+
+stack_weights <- bind_rows(
+  summarize_weights(hitter_stack, "Hitter"),
+  summarize_weights(pitcher_stack, "Pitcher")
+) |>
+  pivot_wider(
+    names_from = model,
+    values_from = weight
+  )
+
+print(stack_weights, n = Inf, width = Inf)
+
+
+
+saveRDS(
+  list(
+    hitter_stack = hitter_stack,
+    pitcher_stack = pitcher_stack,
+    stack_table = stack_table,
+    stack_weights = stack_weights
+  ),
+  "stack_results_final.rds"
+)
+```
+
+## Model Selection
+
+### CV RMSE
+
+| Player Type | Seasons Out | CV Folds | Linear | Elastic Net | XGBoost  | PT Lasso | Stacking |
+|---------|---------|---------|---------|---------|---------|---------|---------|
+| Hitters     | 1           | 8        | 1.53   | 1.52        | 1.53     | 1.54     | **1.51** |
+| Hitters     | 2           | 5        | 1.60   | **1.59**    | 1.61     | 1.61     | **1.59** |
+| Hitters     | 3           | 2        | 1.62   | 1.59        | 1.60     | 1.61     | **1.58** |
+| Pitchers    | 1           | 8        | 1.12   | **1.11**    | 1.13     | 1.13     | **1.11** |
+| Pitchers    | 2           | 5        | 1.28   | 1.27        | 1.28     | 1.27     | **1.26** |
+| Pitchers    | 3           | 2        | 1.36   | **1.33**    | **1.33** | 1.34     | **1.33** |
+
+### Test RMSE
+
+| Player Type | Seasons Out | Linear   | Elastic Net | XGBoost | PT Lasso | Stacking |
+|-------------|-------------|----------|-------------|---------|----------|----------|
+| Hitters     | 1           | 1.45     | 1.46        | 1.45    | 1.46     | **1.44** |
+| Hitters     | 2           | 1.58     | 1.58        | 1.60    | 1.60     | **1.57** |
+| Hitters     | 3           | **1.65** | **1.65**    | 1.67    | 1.68     | **1.65** |
+| Pitchers    | 1           | **1.07** | **1.07**    | 1.08    | **1.07** | **1.07** |
+| Pitchers    | 2           | 1.14     | 1.14        | 1.15    | 1.14     | **1.13** |
+| Pitchers    | 3           | 1.23     | **1.22**    | 1.23    | **1.22** | 1.23     |
+
+```{r}
+# Compare candidate models and stacking on identical CV folds
+compare_matching_cv <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    results[[h]]$cv_predictions |>
+      rename(stack = .pred) |>
+      pivot_longer(
+        cols = all_of(c(stack_models, "stack")),
+        names_to = "model",
+        values_to = "prediction"
+      ) |>
+      group_by(season, model) |>
+      summarise(
+        rmse = rmse_vec(target, prediction),
+        .groups = "drop"
+      ) |>
+      group_by(model) |>
+      summarise(
+        cv_rmse = mean(rmse),
+        n_folds = n(),
+        .groups = "drop"
+      ) |>
+      mutate(
+        player_type = player_type,
+        horizon = h
+      )
+  })
+}
+
+matching_cv <- bind_rows(
+  compare_matching_cv(hitter_stack, "Hitter"),
+  compare_matching_cv(pitcher_stack, "Pitcher")
+) |>
+  select(
+    player_type, horizon, model,
+    cv_rmse, n_folds
+  ) |>
+  pivot_wider(
+    names_from = model,
+    values_from = cv_rmse
+  )
+
+print(matching_cv, n = Inf, width = Inf)
+```
+
+## War model Diagnostics
+
+```{r}
+
+
+get_diagnostic_data <- function(results, player_type) {
+
+  map_dfr(1:3, function(h) {
+
+    results[[h]]$test_predictions |>
+      mutate(
+        player_type = player_type,
+        horizon = h
+      )
+  })
+}
+
+war_diagnostics <- bind_rows(
+  get_diagnostic_data(hitter_stack, "Hitters"),
+  get_diagnostic_data(pitcher_stack, "Pitchers")
+) |>
+  mutate(
+    residual = target - .pred,
+    absolute_error = abs(residual),
+    horizon_label = factor(
+      horizon,
+      levels = 1:3,
+      labels = c(
+        "1 Season Out",
+        "2 Seasons Out",
+        "3 Seasons Out"
+      )
+    )
+  )
+# Act vs pred
+
+
+
+ggplot(
+  war_diagnostics,
+  aes(x = target, y = .pred)
+) +
+  geom_point(
+    alpha = 0.25,
+    color = "#174A7E",
+    size = 1.3
+  ) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "#A71930",
+    linetype = "dashed",
+    linewidth = 0.9
+  ) +
+  facet_grid(player_type ~ horizon_label) +
+  coord_equal() +
+  labs(
+    title = "Actual vs. Predicted WAR",
+    subtitle = "Stacked model performance on test data",
+    x = "Actual WAR",
+    y = "Predicted WAR"
+  ) +
+  theme_bw()
+
+
+#  residuals vs Predicted WAR
+
+ggplot(
+  war_diagnostics,
+  aes(x = .pred, y = residual)
+) +
+  geom_point(
+    alpha = 0.25,
+    color = "#174A7E",
+    size = 1.3
+  ) +
+  geom_hline(
+    yintercept = 0,
+    color = "#A71930",
+    linetype = "dashed"
+  ) +
+  geom_smooth(
+    method = "loess",
+    se = FALSE,
+    color = "black",
+    linewidth = 0.8
+  ) +
+  facet_grid(player_type ~ horizon_label) +
+  labs(
+    title = "Residuals vs. Predicted WAR",
+    subtitle = "Examining prediction bias and error variability",
+    x = "Predicted WAR",
+    y = "Actual WAR - Predicted WAR"
+  ) +
+  theme_bw()
+
+
+# 3. Performance Across Predicted WAR Tiers
+
+war_diagnostics <- war_diagnostics |>
+  mutate(
+    war_tier = cut(
+      .pred,
+      breaks = c(-Inf, 0, 1, 2, 4, Inf),
+      labels = c(
+        "Below 0",
+        "0-1 WAR",
+        "1-2 WAR",
+        "2-4 WAR",
+        "4+ WAR"
+      ),
+      right = FALSE
+    )
+  )
+
+
+# Calculate performance within each WAR tier
+war_tier_metrics <- war_diagnostics |>
+  group_by(
+    player_type,
+    horizon,
+    horizon_label,
+    war_tier
+  ) |>
+  summarise(
+    n = n(),
+    mean_actual = mean(target),
+    mean_predicted = mean(.pred),
+    rmse = rmse_vec(target, .pred),
+    mae = mae_vec(target, .pred),
+    mean_residual = mean(residual),
+    .groups = "drop"
+  )
+
+print(war_tier_metrics, n = Inf, width = Inf)
+
+
+# Visualize RMSE by predicted WAR tier
+ggplot(
+  war_tier_metrics,
+  aes(x = war_tier, y = rmse)
+) +
+  geom_col(fill = "#A71930", width = 0.7) +
+  geom_text(
+    aes(label = paste0("n = ", n)),
+    vjust = -0.4,
+    size = 3
+  ) +
+  facet_grid(player_type ~ horizon_label) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Prediction Error Across WAR Tiers",
+    subtitle = "Player tiers based on projected WAR",
+    x = "Projected WAR Tier",
+    y = "RMSE"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+
+# 4. Correlation Between Candidate Model Predictions
+
+prediction_correlations <- war_diagnostics |>
+  group_by(player_type, horizon_label) |>
+  group_modify(~ {
+
+    .x |>
+      select(lm, enet, xgb, pt) |>
+      cor(use = "pairwise.complete.obs") |>
+      as.data.frame() |>
+      rownames_to_column("model1") |>
+      pivot_longer(
+        cols = -model1,
+        names_to = "model2",
+        values_to = "correlation"
+      )
+  }) |>
+  ungroup() |>
+  mutate(
+    across(
+      c(model1, model2),
+      ~ factor(
+        .x,
+        levels = c("lm", "enet", "xgb", "pt"),
+        labels = c(
+          "Linear",
+          "Elastic Net",
+          "XGBoost",
+          "PT Lasso"
+        )
+      )
+    )
+  )
+
+
+# Correlation heatmap
+ggplot(
+  prediction_correlations,
+  aes(
+    x = model1,
+    y = model2,
+    fill = correlation
+  )
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = sprintf("%.3f", correlation)),
+    size = 3,
+    color = "white"
+  ) +
+  scale_fill_gradient2(
+    low = "#174A7E",
+    mid = "grey50",
+    high = "#A71930",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = "Correlation"
+  ) +
+  facet_grid(player_type ~ horizon_label) +
+  coord_equal() +
+  labs(
+    title = "Correlation Between Candidate Model Predictions",
+    subtitle = "Held-out test predictions",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    panel.grid = element_blank()
+  )
+```
+
+## Re fit War Model For AAV
+
+```{r}
+
+# Historical WAR Projections for AAV Modeling
+
+# Prepare player-season data for a specific forecast horizon
+# Keep missing future outcomes because we still need predictions
+
+prepare_projection_data <- function(data, horizon, drop_cols) {
+  target_col <- paste0("war_next", horizon)
+  data |>
+    select(
+      -all_of(setdiff(paste0("war_next", 1:3), target_col)),
+      -all_of(drop_cols)
+    ) |>
+    rename(target = all_of(target_col)) |>
+    mutate(
+      target_idx = season_idx + horizon,
+      target_season = if_else(
+        target_idx >= 2020,
+        target_idx + 1,
+        target_idx
+      )
+    ) |>
+    arrange(season, playerid)
+}
+
+
+# Retrieve Historical Candidate Predictions
+
+get_historical_candidates <- function(result, train_data, parameters) {
+
+  predictions <- collect_predictions(
+    result$tune_results
+  )
+
+  bind_cols(
+    get_oof_predictions(predictions, train_data),
+
+    predictions |>
+      select(.config, all_of(parameters))
+  )
+}
+
+
+# Select Tuning Parameters Using Available Outcomes
+
+select_historical_params <- function(
+    candidates,
+    base_season,
+    parameters
+) {
+
+  # Only use validation outcomes observed by the forecast date
+  available <- candidates |>
+    filter(target_season <= base_season)
+
+  stopifnot(nrow(available) > 0)
+
+  n_folds <- n_distinct(available$id)
+
+  # Calculate RMSE for each tuning configuration
+  candidate_scores <- available |>
+    group_by(.config, id) |>
+    summarise(
+      rmse = rmse_vec(target, .pred),
+      .groups = "drop"
+    ) |>
+    group_by(.config) |>
+    summarise(
+      cv_rmse = mean(rmse),
+      folds = n(),
+      .groups = "drop"
+    ) |>
+    filter(
+      folds == n_folds,
+      is.finite(cv_rmse)
+    ) |>
+    arrange(cv_rmse, .config)
+
+  stopifnot(nrow(candidate_scores) > 0)
+
+  best_config <- candidate_scores$.config[1]
+
+  selected <- available |>
+    filter(.config == best_config)
+
+  list(
+    params = selected |>
+      select(all_of(parameters)) |>
+      distinct(),
+
+    predictions = selected |>
+      select(
+        id, playerid, season,
+        target_season, target, .pred
+      )
+  )
+}
+
+
+# ============================================================
+# Safe Pretrained Lasso Predictions
+# ============================================================
+
+# Historical free-agent samples may contain only one player
+# or no players from a particular learned group.
+# Temporarily include two training observations per group
+# to prevent matrix dimension errors in ptLasso.
+
+predict_pt_safe <- function(model, new_data, reference_data) {
+
+  # Ordinary Lasso does not require learned groups
+  if (model$method == "Lasso") {
+    return(predict_pt_model(model, new_data))
+  }
+
+  # Identify learned groups in the training data
+  reference_groups <- as.integer(
+    predict(model$group_tree, reference_data)
+  )
+
+  # Select one training observation from each group
+  reference_idx <- match(
+    seq_len(model$n_groups),
+    reference_groups
+  )
+
+  stopifnot(!anyNA(reference_idx))
+
+  # Temporarily add two observations from each group
+  padded_data <- bind_rows(
+    new_data,
+    reference_data[rep(reference_idx, each = 2), ]
+  )
+
+  # Generate predictions
+  predictions <- predict_pt_model(
+    model,
+    padded_data
+  )
+
+  stopifnot(length(predictions) == nrow(padded_data))
+
+  # Retain only predictions for the original observations
+  predictions[seq_len(nrow(new_data))]
+}
+
+
+# Generate Historical Stacked WAR Projections
+
+contract_war_proj <- function(
+    data,
+    contracts,
+    splits,
+    lm_results,
+    enet_results,
+    xgb_results,
+    pt_results,
+    tree_vars,
+    drop_cols
+) {
+
+  map_dfr(1:3, function(h) {
+
+    # Prepare data for the current prediction horizon
+    war_all <- prepare_projection_data(
+      data,
+      h,
+      drop_cols
+    )
+
+    train_original <- splits[[h]]$train
+
+
+    # Retrieve Previously Saved Validation Predictions
+
+    lm_oof <- get_oof_predictions(
+      collect_predictions(lm_results[[h]]$cv_results),
+      train_original
+    )
+
+    pt_oof <- pt_results[[h]]$cv_predictions
+
+    enet_candidates <- get_historical_candidates(
+      enet_results[[h]],
+      train_original,
+      c("penalty", "mixture")
+    )
+
+    xgb_candidates <- get_historical_candidates(
+      xgb_results[[h]],
+      train_original,
+      c("tree_depth", "learn_rate", "min_n")
+    )
+
+
+    # Generate Projections for Each Free-Agent Year
+
+    map_dfr(sort(unique(contracts$fa_year)), function(fy) {
+
+      contracts_fy <- contracts |>
+        filter(fa_year == fy)
+
+      # Use the base season established during data cleaning
+      b <- unique(contracts_fy$base_season)
+
+      stopifnot(length(b) == 1)
+
+      message(
+        "Forecast horizon: ", h,
+        " | FA year: ", fy,
+        " | Base season: ", b
+      )
+
+
+      # Historical Training and Prediction Data
+
+      # Train only on outcomes known by the base season
+      train_fy <- war_all |>
+        filter(
+          !is.na(target),
+          target_season <= b
+        )
+
+      # Select players signing contracts in this FA year
+      new_fy <- war_all |>
+        filter(
+          season == b,
+          playerid %in% contracts_fy$playerid
+        )
+
+
+      # Historical Hyperparameter Selection
+
+      enet_selected <- select_historical_params(
+        enet_candidates,
+        b,
+        c("penalty", "mixture")
+      )
+
+      xgb_selected <- select_historical_params(
+        xgb_candidates,
+        b,
+        c("tree_depth", "learn_rate", "min_n")
+      )
+
+
+      # Estimate Historical Stacking Coefficients
+
+      historical_oof <- combine_stack_predictions(
+        list(
+          lm = lm_oof |>
+            filter(target_season <= b),
+
+          enet = enet_selected$predictions,
+
+          xgb = xgb_selected$predictions,
+
+          pt = pt_oof |>
+            filter(target_season <= b)
+        )
+      )
+
+      weights <- estimate_stack_weights(
+        historical_oof
+      )
+
+
+      # ====================================================
+      # Refit Linear Regression
+      # ====================================================
+
+      lm_fit <- workflow() |>
+        add_recipe(make_lm_recipe(train_fy)) |>
+        add_model(
+          linear_reg() |>
+            set_engine("lm")
+        ) |>
+        fit(data = train_fy)
+
+
+      # ====================================================
+      # Refit Elastic Net
+      # ====================================================
+
+      enet_fit <- workflow() |>
+        add_recipe(make_enet_recipe(train_fy)) |>
+        add_model(enet_spec) |>
+        finalize_workflow(enet_selected$params) |>
+        fit(data = train_fy)
+
+
+      # ====================================================
+      # Refit XGBoost
+      # ====================================================
+
+      xgb_fit <- workflow() |>
+        add_recipe(make_xgb_recipe(train_fy)) |>
+        add_model(xgb_spec) |>
+        finalize_workflow(xgb_selected$params) |>
+        fit(data = train_fy)
+
+
+      # ====================================================
+      # Refit Pretrained Lasso
+      # ====================================================
+
+      pt_fit <- fit_pt_model(
+        train_fy,
+        tree_vars
+      )
+
+
+      # ====================================================
+      # Generate Candidate Model Predictions
+      # ====================================================
+
+      candidate_predictions <- tibble(
+
+        lm = predict(
+          lm_fit,
+          new_fy
+        )$.pred,
+
+        enet = predict(
+          enet_fit,
+          new_fy
+        )$.pred,
+
+        xgb = predict(
+          xgb_fit,
+          new_fy
+        )$.pred,
+
+        pt = predict_pt_safe(
+          pt_fit,
+          new_fy,
+          train_fy
+        )
+      )
+
+
+      # ====================================================
+      # Generate Final Stacked Predictions
+      # ====================================================
+
+      tibble(
+        playerid = new_fy$playerid,
+        fa_year = fy,
+        base_season = b,
+        horizon = h,
+        predicted_war = predict_stack(
+          candidate_predictions,
+          weights
+        )
+      )
+    })
+  })
+}
+
+
+# ============================================================
+# Generate Historical Hitter Projections
+# ============================================================
+
+set.seed(123)
+hitter_proj <- contract_war_proj(
+  data = hitter_model_data,
+  contracts = hitter_contract_model,
+  splits = hitter_splits,
+  lm_results = hitter_lm,
+  enet_results = hitter_enet,
+  xgb_results = hitter_xgb,
+  pt_results = hitter_pt,
+  tree_vars = hitter_tree_vars,
+  drop_cols = hitter_drop_cols
+)
+
+
+# Save hitter projections immediately as a checkpoint
+saveRDS(hitter_proj, "hitter_historical_proj.rds")
+
+# ============================================================
+# Generate Historical Pitcher Projections
+# ============================================================
+
+pitcher_proj <- contract_war_proj(
+  data = pitcher_model_data,
+  contracts = pitcher_contract_model,
+  splits = pitcher_splits,
+  lm_results = pitcher_lm,
+  enet_results = pitcher_enet,
+  xgb_results = pitcher_xgb,
+  pt_results = pitcher_pt,
+  tree_vars = pitcher_tree_vars,
+  drop_cols = pitcher_drop_cols
+)
+
+
+# Save pitcher projections immediately as a checkpoint
+saveRDS(pitcher_proj, "pitcher_historical_proj.rds")
+
+
+# ============================================================
+# Join Projected WAR to Hitter Contract Data
+# ============================================================
+
+hitter_contract_model <- hitter_contract_model |>
+  select(-any_of(paste0("predicted_war_", 1:3))) |>
+  left_join(
+    hitter_proj |>
+      pivot_wider(
+        names_from = horizon,
+        values_from = predicted_war,
+        names_prefix = "predicted_war_"
+      ),
+    by = c("playerid", "fa_year", "base_season"),
+    relationship = "many-to-one"
+  )
+
+
+# ============================================================
+# Join Projected WAR to Pitcher Contract Data
+# ============================================================
+
+pitcher_contract_model <- pitcher_contract_model |>
+  select(-any_of(paste0("predicted_war_", 1:3))) |>
+  left_join(
+    pitcher_proj |>
+      pivot_wider(
+        names_from = horizon,
+        values_from = predicted_war,
+        names_prefix = "predicted_war_"
+      ),
+    by = c("playerid", "fa_year", "base_season"),
+    relationship = "many-to-one"
+  )
+
+
+# ============================================================
+# Verify Historical Projections
+# ============================================================
+
+# Verify dataset dimensions
+dim(hitter_contract_model)
+dim(pitcher_contract_model)
+
+
+# Check for missing hitter projections
+hitter_contract_model |>
+  summarise(
+    across(
+      starts_with("predicted_war_"),
+      ~ sum(is.na(.x))
+    )
+  )
+
+
+# Check for missing pitcher projections
+pitcher_contract_model |>
+  summarise(
+    across(
+      starts_with("predicted_war_"),
+      ~ sum(is.na(.x))
+    )
+  )
+
+
+# Examine projections for largest hitter contracts
+hitter_contract_model |>
+  select(
+    player,
+    fa_year,
+    aav,
+    war,
+    predicted_war_1,
+    predicted_war_2,
+    predicted_war_3
+  ) |>
+  arrange(desc(aav)) |>
+  head(10)
+
+
+# Examine projections for largest pitcher contracts
+pitcher_contract_model |>
+  select(
+    player,
+    fa_year,
+    aav,
+    war,
+    predicted_war_1,
+    predicted_war_2,
+    predicted_war_3
+  ) |>
+  arrange(desc(aav)) |>
+  head(10)
+
+
+# ============================================================
+# Save Final Contract Data with Historical WAR Projections
+# ============================================================
+
+saveRDS(
+  list(
+    hitter_contract_model = hitter_contract_model,
+    pitcher_contract_model = pitcher_contract_model
+  ),
+  "contract_data_proj_final.rds"
+)
+
+```
+
+# AAV Model
+
+## Salary Market Adjustment
+
+```{r}
+# MLB Salary Inflation Adjustment
+
+# Average Opening Day salaries from Cot's Baseball Contracts
+# Exclude the shortened 2020 season
+
+salary_tbl <- tribble(
+  ~year, ~season_avg_salary,
+  2015, 4223400,
+  2016, 4443842,
+  2017, 4598676,
+  2018, 4573919,
+  2019, 4443267,
+  2021, 4203128,
+  2022, 4451425,
+  2023, 4920787,
+  2024, 5062253,
+  2025, 5097950,
+  2026, 5336605
+)
+
+
+# Use 2026 as the reference salary level
+ref_salary <- salary_tbl |>
+  filter(year == 2026) |>
+  pull(season_avg_salary)
+
+
+# Function to adjust historical contract AAV
+adjust_aav <- function(data) {
+
+  data |>
+    select(-any_of(c(
+      "season_avg_salary",
+      "inflation_multiplier",
+      "aav_adj"
+    ))) |>
+    left_join(
+      salary_tbl,
+      by = c("base_season" = "year")
+    ) |>
+    mutate(
+      inflation_multiplier = ref_salary / season_avg_salary,
+      aav_adj = aav * inflation_multiplier
+    )
+}
+
+
+# Apply adjustment to both contract datasets
+hitter_contract_model <- adjust_aav(hitter_contract_model)
+
+pitcher_contract_model <- adjust_aav(pitcher_contract_model)
+
+
+# Examine adjustment factors
+salary_tbl |>
+  mutate(
+    inflation_multiplier = ref_salary / season_avg_salary
+  ) |>
+  print(n = Inf)
+
+
+
+
+# Save final contract modeling datasets
+saveRDS(
+  list(
+    hitter_contract_model = hitter_contract_model,
+    pitcher_contract_model = pitcher_contract_model
+  ),
+  "contract_data_final.rds"
+)
+```
+
+## Data Prep
+
+```{r}
+
+
+# Shared player and contract variables
+aav_vars <- c(
+  "player",
+  "playerid",
+  "fa_year",
+  "years",
+  "aav",
+  "aav_adj",
+  "age_fg",
+  "war",
+  "n_seasons",
+  "predicted_war_1",
+  "predicted_war_2",
+  "predicted_war_3"
+)
+
+position_vars <- c(
+  "pos_c", "pos_1b", "pos_2b", "pos_3b",
+  "pos_ss", "pos_of", "pos_dh"
+)
+
+
+
+hitter_aav_stats <- c(
+  # Traditional statistics
+  "g", "hr", "sb", "avg",
+
+  # Advanced offensive statistics
+  "iso", "babip", "w_rc_plus",
+  "bb_pct", "k_pct",
+
+  # Batted-ball statistics
+  "gb_pct", "ld_pct", "hr_fb", "hard_pct",
+
+  # Plate discipline
+  "o_swing_pct", "z_contact_pct",
+  "sw_str_pct", "swing_pct",
+
+  # Player value and speed
+  "war", "offense", "defense",
+  "base_running", "spd"
+)
+
+pitcher_aav_stats <- c(
+  # Playing time and role
+  "g", "sv", "hld",
+
+  # Traditional statistics
+  "era", "whip", "hr",
+
+  # Advanced pitching statistics
+  "fip", "siera", "k_pct", "bb_pct",
+
+  # Batted-ball statistics
+  "babip", "lob_pct", "gb_pct", "hr_fb",
+
+  # Plate discipline
+  "sw_str_pct", "o_swing_pct", "z_contact_pct",
+
+  # Player value and role
+  "war", "start_share"
+)
+
+# Complete Missing Three-Year Averages
+
+add_aav_averages <- function(
+    contracts,
+    model_data,
+    stats,
+    time_var,
+    arithmetic_vars
+) {
+
+  missing_vars <- stats[
+    !paste0(stats, "_3yr") %in% names(contracts)
+  ]
+
+  # Reuse existing three-year averages when available
+  if (length(missing_vars) == 0) {
+    return(contracts)
+  }
+
+  message(
+    "Creating missing averages: ",
+    paste(missing_vars, collapse = ", ")
+  )
+
+  stopifnot(
+    all(missing_vars %in% names(model_data))
+  )
+
+  # Current season and two previous eligible seasons
+  history <- map_dfr(
+    0:2,
+    function(lag_year) {
+
+      model_data |>
+        transmute(
+          playerid,
+          season_idx = season_idx + lag_year,
+          historical_weight = .data[[time_var]],
+          across(all_of(missing_vars))
+        )
+    }
+  )
+
+  # Calculate historical averages
+  averages <- history |>
+    group_by(playerid, season_idx) |>
+    summarise(
+      across(
+        all_of(missing_vars),
+        function(x) {
+
+          if (cur_column() %in% arithmetic_vars) {
+
+            if (all(is.na(x))) {
+              return(NA_real_)
+            }
+
+            return(mean(x, na.rm = TRUE))
+          }
+
+          valid <- is.finite(x) &
+            is.finite(historical_weight) &
+            historical_weight > 0
+
+          if (!any(valid)) {
+            return(NA_real_)
+          }
+
+          weighted.mean(
+            x[valid],
+            historical_weight[valid]
+          )
+        }
+      ),
+      .groups = "drop"
+    ) |>
+    rename_with(
+      ~ paste0(.x, "_3yr"),
+      all_of(missing_vars)
+    )
+
+  # Match historical averages to contract base seasons
+  averages <- model_data |>
+    distinct(playerid, season, season_idx) |>
+    left_join(
+      averages,
+      by = c("playerid", "season_idx")
+    ) |>
+    select(-season_idx) |>
+    rename(base_season = season)
+
+  contracts |>
+    left_join(
+      averages,
+      by = c("playerid", "base_season"),
+      relationship = "many-to-one"
+    )
+}
+
+# Hitter averages
+hitter_aav_source <- add_aav_averages(
+  contracts = hitter_contract_model,
+  model_data = hitter_model_data,
+  stats = hitter_aav_stats,
+  time_var = "pa",
+  arithmetic_vars = c(
+    "g", "hr", "sb", "war",
+    "offense", "defense", "base_running"
+  )
+)
+
+# Pitcher averages
+pitcher_aav_source <- add_aav_averages(
+  contracts = pitcher_contract_model,
+  model_data = pitcher_model_data,
+  stats = pitcher_aav_stats,
+  time_var = "ip",
+  arithmetic_vars = c(
+    "g", "sv", "hld", "hr", "war"
+  )
+)
+
+# Hitter AAV Data
+
+hitter_aav_data <- hitter_aav_source |>
+  transmute(
+    across(all_of(aav_vars)),
+
+    player_type = "Hitter",
+    role = "Hitter",
+
+    bats = factor(bats),
+
+    # Playing time
+    pa_3yr = playing_time_3yr,
+
+    # Position indicators
+    across(all_of(position_vars)),
+
+    # Three-year performance averages
+    across(
+      all_of(paste0(hitter_aav_stats, "_3yr"))
+    ),
+
+    # Adjusted AAV in millions
+    aav_m = aav_adj / 1e6
+  ) |>
+  filter(
+    years >= 1,
+    aav >= 500000,
+    is.finite(aav_m)
+  ) |>
+  arrange(fa_year, player)
+
+# Pitcher AAV Data
+
+pitcher_aav_data <- pitcher_aav_source |>
+  transmute(
+    across(all_of(aav_vars)),
+
+    player_type = "Pitcher",
+
+    # Starter or reliever
+    role = factor(
+      if_else(
+        start_share >= 0.5,
+        "Starter",
+        "Reliever"
+      )
+    ),
+
+    throws = factor(throws),
+
+    # Playing time
+    ip_3yr = playing_time_3yr,
+
+    # Three-year performance averages
+    across(
+      all_of(paste0(pitcher_aav_stats, "_3yr"))
+    ),
+
+    # Adjusted AAV in millions
+    aav_m = aav_adj / 1e6
+  ) |>
+  filter(
+    years >= 1,
+    aav >= 500000,
+    is.finite(aav_m)
+  ) |>
+  arrange(fa_year, player)
+
+# Define Hitter Predictors
+
+aav_hitter_features <- c(
+  # Player information
+  "age_fg",
+  "bats",
+  position_vars,
+
+  # Playing time and experience
+  "pa_3yr",
+  "n_seasons",
+
+  # Historical performance
+  paste0(hitter_aav_stats, "_3yr"),
+
+  # Projected WAR
+  "predicted_war_1",
+  "predicted_war_2",
+  "predicted_war_3"
+)
+
+# Define Pitcher Predictors
+
+aav_pitcher_features <- c(
+  # Player information
+  "age_fg",
+  "throws",
+  "role",
+
+  # Playing time and experience
+  "ip_3yr",
+  "n_seasons",
+
+  # Historical performance
+  paste0(pitcher_aav_stats, "_3yr"),
+
+  # Projected WAR
+  "predicted_war_1",
+  "predicted_war_2",
+  "predicted_war_3"
+)
+
+#
+
+aav_data <- bind_rows(
+  hitter_aav_data,
+  pitcher_aav_data
+) |>
+  mutate(role = factor(role))
+
+# Temporal Train/Test Split
+
+aav_hitter_train <- hitter_aav_data |>
+  filter(fa_year <= 2023)
+
+aav_hitter_test <- hitter_aav_data |>
+  filter(fa_year >= 2024)
+
+aav_pitcher_train <- pitcher_aav_data |>
+  filter(fa_year <= 2023)
+
+aav_pitcher_test <- pitcher_aav_data |>
+  filter(fa_year >= 2024)
+
+# Expanding-Window Temporal Cross-Validation
+
+make_aav_folds <- function(data) {
+
+  assessment_years <- 2020:2023
+
+  manual_rset(
+    splits = map(
+      assessment_years,
+      function(year) {
+
+        make_splits(
+          list(
+            analysis = which(data$fa_year < year),
+            assessment = which(data$fa_year == year)
+          ),
+          data = data
+        )
+      }
+    ),
+    ids = paste0("Fold", seq_along(assessment_years))
+  )
+}
+
+aav_hitter_folds <- make_aav_folds(aav_hitter_train)
+
+aav_pitcher_folds <- make_aav_folds(aav_pitcher_train)
+
+
+
+aav_metrics <- metric_set(rmse, mae, rsq)
+
+# Verify Modeling Datasets
+
+aav_split_summary <- tibble(
+  player_type = c("Hitter", "Pitcher"),
+
+  total_n = c(
+    nrow(hitter_aav_data),
+    nrow(pitcher_aav_data)
+  ),
+
+  train_n = c(
+    nrow(aav_hitter_train),
+    nrow(aav_pitcher_train)
+  ),
+
+  test_n = c(
+    nrow(aav_hitter_test),
+    nrow(aav_pitcher_test)
+  ),
+
+  predictors = c(
+    length(aav_hitter_features),
+    length(aav_pitcher_features)
+  ),
+
+  cv_folds = c(
+    nrow(aav_hitter_folds),
+    nrow(aav_pitcher_folds)
+  )
+)
+
+print(aav_split_summary, width = Inf)
+
+aav_hitter_features
+aav_pitcher_features
+
+aav_data |> count(role)
+
+aav_data |> count(fa_year)
+
+# Save modeling data
+saveRDS(
+  list(
+    hitters = hitter_aav_data,
+    pitchers = pitcher_aav_data,
+    hitter_features = aav_hitter_features,
+    pitcher_features = aav_pitcher_features
+  ),
+  "aav_model_data_final.rds"
+)
+```
+
+## Linear Regression (baseline)
+
+| Player Type | CV RMSE | CV MAE | Test RMSE | Test MAE | Test R² |
+|-------------|---------|--------|-----------|----------|---------|
+| Hitters     | 5.45    | 4.06   | 6.21      | 4.44     | 0.748   |
+| Pitchers    | 5.49    | 3.98   | 4.84      | 3.69     | 0.720   |
+| Overall     | 5.49    | 4.01   | 5.42      | 3.98     | 0.734   |
+
+```{r}
+
+
+aav_lm_spec <- linear_reg() |>
+  set_engine("lm") |>
+  set_mode("regression")
+
+
+
+make_aav_lm_recipe <- function(data, features) {
+
+  recipe(
+    reformulate(features, response = "aav_m"),
+    data = data
+  ) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+    step_zv(all_predictors()) |>
+    step_ns(age_fg, deg_free = 3) |>
+    step_ns(predicted_war_1, deg_free = 3) |>
+    step_normalize(all_numeric_predictors()) |>
+    step_lincomb(all_numeric_predictors())
+}
+
+
+
+fit_aav_lm <- function(train_data, test_data, folds, features) {
+
+  rec <- make_aav_lm_recipe(
+    train_data,
+    features
+  )
+
+  wf <- workflow() |>
+    add_recipe(rec) |>
+    add_model(aav_lm_spec)
+
+  # Temporal cross-validation
+  set.seed(123)
+
+  cv_results <- fit_resamples(
+    wf,
+    resamples = folds,
+    metrics = metric_set(rmse, mae),
+    control = control_resamples(save_pred = TRUE)
+  )
+
+  # Collect out-of-fold predictions
+  cv_predictions <- collect_predictions(cv_results) |>
+    mutate(
+      .pred = pmax(.pred, 0),
+      fa_year = train_data$fa_year[.row]
+    )
+
+  # Calculate CV metrics
+  cv_metrics <- cv_predictions |>
+    group_by(id) |>
+    summarise(
+      rmse = rmse_vec(aav_m, .pred),
+      mae = mae_vec(aav_m, .pred),
+      .groups = "drop"
+    ) |>
+    summarise(
+      cv_rmse = mean(rmse),
+      cv_mae = mean(mae)
+    )
+
+  # Fit on entire training dataset
+  final_fit <- wf |>
+    fit(data = train_data)
+
+  # Test predictions
+  test_predictions <- test_data |>
+    select(player, playerid, fa_year, role, aav_m) |>
+    mutate(.row = row_number()) |>
+    bind_cols(
+      predict(final_fit, new_data = test_data)
+    ) |>
+    mutate(.pred = pmax(.pred, 0))
+
+  # Test metrics
+  test_metrics <- aav_metrics(
+    test_predictions,
+    truth = aav_m,
+    estimate = .pred
+  )
+
+  list(
+    features = features,
+    workflow = wf,
+    cv_results = cv_results,
+    cv_predictions = cv_predictions,
+    cv_metrics = cv_metrics,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+# Hitter Linear Regression
+
+aav_hitter_lm <- fit_aav_lm(
+  train_data = aav_hitter_train,
+  test_data = aav_hitter_test,
+  folds = aav_hitter_folds,
+  features = aav_hitter_features
+)
+
+# Pitcher Linear Regression
+
+aav_pitcher_lm <- fit_aav_lm(
+  train_data = aav_pitcher_train,
+  test_data = aav_pitcher_test,
+  folds = aav_pitcher_folds,
+  features = aav_pitcher_features
+)
+
+
+# Combine Results
+
+aav_lm_results <- list(
+  Hitter = aav_hitter_lm,
+  Pitcher = aav_pitcher_lm
+)
+
+aav_lm_table <- imap_dfr(
+  aav_lm_results,
+  function(result, player_type) {
+
+    tibble(
+      player_type = player_type,
+      model = "Linear Regression",
+      cv_rmse = result$cv_metrics$cv_rmse,
+      cv_mae = result$cv_metrics$cv_mae,
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  }
+)
+
+
+
+aav_lm_overall_cv <- bind_rows(
+  aav_hitter_lm$cv_predictions,
+  aav_pitcher_lm$cv_predictions
+) |>
+  group_by(id) |>
+  summarise(
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  summarise(
+    cv_rmse = mean(rmse),
+    cv_mae = mean(mae)
+  )
+
+aav_lm_overall_test <- bind_rows(
+  aav_hitter_lm$test_predictions,
+  aav_pitcher_lm$test_predictions
+)
+
+aav_lm_table <- bind_rows(
+  aav_lm_table,
+
+  tibble(
+    player_type = "Overall",
+    model = "Linear Regression",
+    cv_rmse = aav_lm_overall_cv$cv_rmse,
+    cv_mae = aav_lm_overall_cv$cv_mae,
+    test_rmse = rmse_vec(
+      aav_lm_overall_test$aav_m,
+      aav_lm_overall_test$.pred
+    ),
+    test_mae = mae_vec(
+      aav_lm_overall_test$aav_m,
+      aav_lm_overall_test$.pred
+    ),
+    test_rsq = rsq_vec(
+      aav_lm_overall_test$aav_m,
+      aav_lm_overall_test$.pred
+    )
+  )
+)
+
+print(aav_lm_table, n = Inf, width = Inf)
+
+# ============================================================
+# Save Results
+# ============================================================
+
+saveRDS(
+  aav_lm_results,
+  "aav_split_lm_results_final.rds"
+)
+```
+
+## Elastic Net
+
+| Player Type | CV RMSE | CV MAE | Test RMSE | Test MAE | Test R² |
+|-------------|---------|--------|-----------|----------|---------|
+| Hitters     | 4.96    | 3.79   | 6.46      | 4.41     | 0.767   |
+| Pitchers    | 5.47    | 3.95   | 4.99      | 3.76     | 0.721   |
+| Overall     | 5.25    | 3.87   | 5.61      | 4.02     | 0.742   |
+
+```{r}
+
+
+aav_enet_spec <- linear_reg(
+  penalty = tune(),
+  mixture = tune()
+) |>
+  set_engine("glmnet", standardize = FALSE) |>
+  set_mode("regression")
+
+# Hyperparameter grid
+aav_enet_grid <- expand_grid(
+  penalty = 10^seq(-4, 1, length.out = 30),
+  mixture = c(0, 0.25, 0.50, 0.75, 1)
+)
+
+
+
+make_aav_enet_recipe <- function(data, features) {
+
+  recipe(
+    reformulate(features, response = "aav_m"),
+    data = data
+  ) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+    step_zv(all_predictors()) |>
+    step_ns(age_fg, deg_free = 3) |>
+    step_ns(predicted_war_1, deg_free = 3) |>
+    step_normalize(all_numeric_predictors())
+}
+
+
+
+fit_aav_enet <- function(
+    train_data,
+    test_data,
+    folds,
+    features
+) {
+
+  rec <- make_aav_enet_recipe(
+    train_data,
+    features
+  )
+
+  wf <- workflow() |>
+    add_recipe(rec) |>
+    add_model(aav_enet_spec)
+
+  # Hyperparameter tuning
+  set.seed(123)
+
+  tune_results <- tune_grid(
+    wf,
+    resamples = folds,
+    grid = aav_enet_grid,
+    metrics = metric_set(rmse, mae),
+    control = control_grid(save_pred = TRUE)
+  )
+
+  # Collect out-of-fold predictions
+  cv_preds <- collect_predictions(tune_results) |>
+    mutate(
+      .pred = pmax(.pred, 0),
+      fa_year = train_data$fa_year[.row]
+    )
+
+  # Evaluate each hyperparameter combination
+  cv_scores <- cv_preds |>
+    group_by(.config, penalty, mixture, id) |>
+    summarise(
+      rmse = rmse_vec(aav_m, .pred),
+      mae = mae_vec(aav_m, .pred),
+      .groups = "drop"
+    ) |>
+    group_by(.config, penalty, mixture) |>
+    summarise(
+      cv_rmse = mean(rmse),
+      cv_mae = mean(mae),
+      n_folds = n(),
+      .groups = "drop"
+    ) |>
+    filter(
+      n_folds == nrow(folds),
+      is.finite(cv_rmse)
+    ) |>
+    arrange(cv_rmse)
+
+  # Select best hyperparameters
+  best <- cv_scores |>
+    slice(1)
+
+  best_params <- best |>
+    select(penalty, mixture)
+
+  # Retain selected CV predictions
+  cv_predictions <- cv_preds |>
+    filter(.config == best$.config)
+
+  # Finalize workflow
+  final_wf <- finalize_workflow(
+    wf,
+    best_params
+  )
+
+  # Fit on entire training dataset
+  final_fit <- final_wf |>
+    fit(data = train_data)
+
+  # Test predictions
+  test_predictions <- test_data |>
+    select(player, playerid, fa_year, role, aav_m) |>
+    mutate(.row = row_number()) |>
+    bind_cols(
+      predict(final_fit, new_data = test_data)
+    ) |>
+    mutate(.pred = pmax(.pred, 0))
+
+  # Test metrics
+  test_metrics <- aav_metrics(
+    test_predictions,
+    truth = aav_m,
+    estimate = .pred
+  )
+
+  list(
+    features = features,
+    workflow = final_wf,
+    tune_results = tune_results,
+    best_params = best_params,
+    cv_predictions = cv_predictions,
+    cv_metrics = best,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+
+aav_hitter_enet <- fit_aav_enet(
+  train_data = aav_hitter_train,
+  test_data = aav_hitter_test,
+  folds = aav_hitter_folds,
+  features = aav_hitter_features
+)
+
+
+
+aav_pitcher_enet <- fit_aav_enet(
+  train_data = aav_pitcher_train,
+  test_data = aav_pitcher_test,
+  folds = aav_pitcher_folds,
+  features = aav_pitcher_features
+)
+
+# Combine Results
+
+aav_enet_results <- list(
+  Hitter = aav_hitter_enet,
+  Pitcher = aav_pitcher_enet
+)
+
+aav_enet_table <- imap_dfr(
+  aav_enet_results,
+  function(result, player_type) {
+
+    tibble(
+      player_type = player_type,
+      model = "Elastic Net",
+      penalty = result$best_params$penalty,
+      mixture = result$best_params$mixture,
+      cv_rmse = result$cv_metrics$cv_rmse,
+      cv_mae = result$cv_metrics$cv_mae,
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  }
+)
+
+
+
+aav_enet_overall_cv <- bind_rows(
+  aav_hitter_enet$cv_predictions,
+  aav_pitcher_enet$cv_predictions
+) |>
+  group_by(id) |>
+  summarise(
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  summarise(
+    cv_rmse = mean(rmse),
+    cv_mae = mean(mae)
+  )
+
+aav_enet_overall_test <- bind_rows(
+  aav_hitter_enet$test_predictions,
+  aav_pitcher_enet$test_predictions
+)
+
+aav_enet_table <- bind_rows(
+  aav_enet_table,
+
+  tibble(
+    player_type = "Overall",
+    model = "Elastic Net",
+    penalty = NA_real_,
+    mixture = NA_real_,
+    cv_rmse = aav_enet_overall_cv$cv_rmse,
+    cv_mae = aav_enet_overall_cv$cv_mae,
+    test_rmse = rmse_vec(
+      aav_enet_overall_test$aav_m,
+      aav_enet_overall_test$.pred
+    ),
+    test_mae = mae_vec(
+      aav_enet_overall_test$aav_m,
+      aav_enet_overall_test$.pred
+    ),
+    test_rsq = rsq_vec(
+      aav_enet_overall_test$aav_m,
+      aav_enet_overall_test$.pred
+    )
+  )
+)
+
+print(aav_enet_table, n = Inf, width = Inf)
+
+# ============================================================
+# Save Results
+# ============================================================
+
+saveRDS(
+  aav_enet_results,
+  "aav_split_enet_results_final.rds"
+)
+```
+
+## XGBoost
+
+| Player Type | Tree Depth | Learning Rate | Min N | CV RMSE | CV MAE | Test RMSE | Test MAE | Test R² |
+|--------|--------|--------|--------|--------|--------|--------|--------|--------|
+| Hitters | 6 | 0.0455 | 12 | 5.24 | 3.75 | 6.67 | 4.28 | 0.775 |
+| Pitchers | 4 | 0.0135 | 5 | 5.54 | 3.98 | 5.56 | 4.07 | 0.624 |
+| Overall | — | — | — | 5.42 | 3.87 | 6.02 | 4.15 | 0.693 |
+
+```{r}
+
+
+
+aav_xgb_spec <- boost_tree(
+  trees = 500,
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n = tune()
+) |>
+  set_engine("xgboost", nthread = 2) |>
+  set_mode("regression")
+
+
+
+set.seed(123)
+
+aav_xgb_grid <- grid_space_filling(
+  tree_depth(range = c(1L, 6L)),
+  learn_rate(range = c(-2.5, -0.5)),
+  min_n(range = c(5L, 40L)),
+  size = 20
+)
+
+
+
+make_aav_xgb_recipe <- function(data, features) {
+
+  recipe(
+    reformulate(features, response = "aav_m"),
+    data = data
+  ) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_unknown(all_nominal_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+    step_zv(all_predictors())
+}
+
+
+
+fit_aav_xgb <- function(
+    train_data,
+    test_data,
+    folds,
+    features
+) {
+
+  rec <- make_aav_xgb_recipe(
+    train_data,
+    features
+  )
+
+  wf <- workflow() |>
+    add_recipe(rec) |>
+    add_model(aav_xgb_spec)
+
+  # Hyperparameter tuning
+  set.seed(123)
+
+  tune_results <- tune_grid(
+    wf,
+    resamples = folds,
+    grid = aav_xgb_grid,
+    metrics = metric_set(rmse, mae),
+    control = control_grid(save_pred = TRUE)
+  )
+
+  # Collect out-of-fold predictions
+  cv_preds <- collect_predictions(tune_results) |>
+    mutate(
+      .pred = pmax(.pred, 0),
+      fa_year = train_data$fa_year[.row]
+    )
+
+  # Evaluate each hyperparameter combination
+  cv_scores <- cv_preds |>
+    group_by(.config, tree_depth, learn_rate, min_n, id) |>
+    summarise(
+      rmse = rmse_vec(aav_m, .pred),
+      mae = mae_vec(aav_m, .pred),
+      .groups = "drop"
+    ) |>
+    group_by(.config, tree_depth, learn_rate, min_n) |>
+    summarise(
+      cv_rmse = mean(rmse),
+      cv_mae = mean(mae),
+      n_folds = n(),
+      .groups = "drop"
+    ) |>
+    filter(
+      n_folds == nrow(folds),
+      is.finite(cv_rmse)
+    ) |>
+    arrange(cv_rmse)
+
+  # Select best hyperparameters
+  best <- cv_scores |>
+    slice(1)
+
+  best_params <- best |>
+    select(tree_depth, learn_rate, min_n)
+
+  # Retain selected CV predictions
+  cv_predictions <- cv_preds |>
+    filter(.config == best$.config)
+
+  # Finalize workflow
+  final_wf <- finalize_workflow(
+    wf,
+    best_params
+  )
+
+  # Fit on entire training dataset
+  final_fit <- final_wf |>
+    fit(data = train_data)
+
+  # Test predictions
+  test_predictions <- test_data |>
+    select(player, playerid, fa_year, role, aav_m) |>
+    mutate(.row = row_number()) |>
+    bind_cols(
+      predict(final_fit, new_data = test_data)
+    ) |>
+    mutate(.pred = pmax(.pred, 0))
+
+  # Test metrics
+  test_metrics <- aav_metrics(
+    test_predictions,
+    truth = aav_m,
+    estimate = .pred
+  )
+
+  list(
+    features = features,
+    workflow = final_wf,
+    tune_results = tune_results,
+    best_params = best_params,
+    cv_predictions = cv_predictions,
+    cv_metrics = best,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+
+aav_hitter_xgb <- fit_aav_xgb(
+  train_data = aav_hitter_train,
+  test_data = aav_hitter_test,
+  folds = aav_hitter_folds,
+  features = aav_hitter_features
+)
+
+
+
+aav_pitcher_xgb <- fit_aav_xgb(
+  train_data = aav_pitcher_train,
+  test_data = aav_pitcher_test,
+  folds = aav_pitcher_folds,
+  features = aav_pitcher_features
+)
+
+
+aav_xgb_results <- list(
+  Hitter = aav_hitter_xgb,
+  Pitcher = aav_pitcher_xgb
+)
+
+aav_xgb_table <- imap_dfr(
+  aav_xgb_results,
+  function(result, player_type) {
+
+    tibble(
+      player_type = player_type,
+      model = "XGBoost",
+      tree_depth = result$best_params$tree_depth,
+      learn_rate = result$best_params$learn_rate,
+      min_n = result$best_params$min_n,
+      cv_rmse = result$cv_metrics$cv_rmse,
+      cv_mae = result$cv_metrics$cv_mae,
+      test_rmse = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rmse"
+      ],
+      test_mae = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "mae"
+      ],
+      test_rsq = result$test_metrics$.estimate[
+        result$test_metrics$.metric == "rsq"
+      ]
+    )
+  }
+)
+
+# Overall Performance
+
+aav_xgb_overall_cv <- bind_rows(
+  aav_hitter_xgb$cv_predictions,
+  aav_pitcher_xgb$cv_predictions
+) |>
+  group_by(id) |>
+  summarise(
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  summarise(
+    cv_rmse = mean(rmse),
+    cv_mae = mean(mae)
+  )
+
+aav_xgb_overall_test <- bind_rows(
+  aav_hitter_xgb$test_predictions,
+  aav_pitcher_xgb$test_predictions
+)
+
+aav_xgb_table <- bind_rows(
+  aav_xgb_table,
+
+  tibble(
+    player_type = "Overall",
+    model = "XGBoost",
+    tree_depth = NA_integer_,
+    learn_rate = NA_real_,
+    min_n = NA_integer_,
+    cv_rmse = aav_xgb_overall_cv$cv_rmse,
+    cv_mae = aav_xgb_overall_cv$cv_mae,
+    test_rmse = rmse_vec(
+      aav_xgb_overall_test$aav_m,
+      aav_xgb_overall_test$.pred
+    ),
+    test_mae = mae_vec(
+      aav_xgb_overall_test$aav_m,
+      aav_xgb_overall_test$.pred
+    ),
+    test_rsq = rsq_vec(
+      aav_xgb_overall_test$aav_m,
+      aav_xgb_overall_test$.pred
+    )
+  )
+)
+
+print(aav_xgb_table, n = Inf, width = Inf)
+
+# ============================================================
+# Save Results
+# ============================================================
+
+saveRDS(
+  aav_xgb_results,
+  "aav_split_xgb_results_final.rds"
+)
+
+```
+
+## Pre training w the lasso
+
+| Player Type | Max Depth | Min Bucket | Groups | Alpha | CV RMSE | CV MAE | Test RMSE | Test MAE | Test R² |
+|--------|--------|--------|--------|--------|--------|--------|--------|--------|--------|
+| Hitters | 3 | 25 | 6 | 0.3 | 4.97 | 3.74 | 6.57 | 4.61 | 0.743 |
+| Pitchers | 1 | 15 | 2 | 1.0 | 5.42 | 3.86 | 5.28 | 3.93 | 0.688 |
+| Overall | — | — | — | — | 5.23 | 3.80 | 5.82 | 4.20 | 0.714 |
+
+```{r}
+
+
+
+library(ptLasso)
+library(rpart)
+library(rpart.plot)
+library(glmnet)
+
+
+# Variables Used to Learn Groups
+
+aav_hitter_tree_vars <- c(
+  "age_fg",
+  "war_3yr",
+  "predicted_war_1",
+  "pa_3yr"
+)
+
+aav_pitcher_tree_vars <- c(
+  "age_fg",
+  "war_3yr",
+  "predicted_war_1",
+  "ip_3yr",
+  "role"
+)
+
+
+
+# Tree Tuning Grid
+
+aav_pt_grid <- expand_grid(
+  maxdepth = c(1, 2, 3),
+  minbucket = c(15, 25, 40)
+) |>
+  mutate(
+    config = row_number()
+  )
+
+aav_pt_grid
+
+
+# Fit Pre-trained Lasso
+
+fit_aav_pt_model <- function(train_data, features, tree_vars,
+                             maxdepth = 2, minbucket = 25) {
+
+  # Same preprocessing as Elastic Net
+  pt_rec <- make_aav_enet_recipe(
+    train_data,
+    features
+  )
+
+  rec_prep <- prep(
+    pt_rec,
+    training = train_data
+  )
+
+  xtrain <- bake(
+    rec_prep,
+    new_data = train_data,
+    all_predictors()
+  ) |>
+    as.matrix()
+
+  ytrain <- train_data$aav_m
+
+
+  # Learn groups using training data only
+  tree_data <- train_data |>
+    select(aav_m, all_of(tree_vars))
+
+  treefit <- rpart(
+    aav_m ~ .,
+    data = tree_data,
+    method = "anova",
+    control = rpart.control(
+      maxdepth = maxdepth,
+      minsplit = 2 * minbucket,
+      minbucket = minbucket,
+      cp = 0.01
+    )
+  )
+
+
+  # Preserve original tree for visualization
+  group_tree <- treefit
+
+  leaf <- group_tree$frame$var == "<leaf>"
+
+  group_tree$frame[leaf, "yval"] <- seq_len(sum(leaf))
+
+
+  # Assign training observations to groups
+  groups_train <- as.integer(
+    predict(group_tree, newdata = train_data)
+  )
+
+  n_groups <- length(unique(groups_train))
+
+
+  # Fall back to ordinary Lasso if no split is found
+  set.seed(123)
+
+  if (n_groups == 1) {
+
+    pt_fit <- cv.glmnet(
+      xtrain,
+      ytrain,
+      alpha = 1,
+      family = "gaussian",
+      nfolds = 5,
+      type.measure = "mse"
+    )
+
+    alphahat <- NA_real_
+
+  } else {
+
+    pt_fit <- cv.ptLasso(
+      x = xtrain,
+      y = ytrain,
+      groups = groups_train,
+      family = "gaussian",
+      type.measure = "mse",
+      nfolds = 5
+    )
+
+    alphahat <- pt_fit$alphahat
+  }
+
+
+  list(
+    fit = pt_fit,
+    recipe = rec_prep,
+    tree = treefit,
+    group_tree = group_tree,
+    groups_train = groups_train,
+    xtrain = xtrain,
+    n_groups = n_groups,
+    alphahat = alphahat
+  )
+}
+
+
+# Predict 
+
+predict_aav_pt_model <- function(model, new_data) {
+
+  xtest <- bake(
+    model$recipe,
+    new_data = new_data,
+    all_predictors()
+  ) |>
+    as.matrix()
+
+  groups_test <- as.integer(
+    predict(
+      model$group_tree,
+      newdata = new_data
+    )
+  )
+
+
+  # Ordinary Lasso fallback
+  if (model$n_groups == 1) {
+
+    preds <- predict(
+      model$fit,
+      newx = xtest,
+      s = "lambda.min"
+    ) |>
+      as.numeric()
+
+    return(pmax(preds, 0))
+  }
+
+
+  # Ensure every training group is represented
+  # in the prediction data with at least two observations
+  pad_idx <- split(
+    seq_along(model$groups_train),
+    model$groups_train
+  ) |>
+    map(~ head(.x, 2)) |>
+    unlist(use.names = FALSE)
+
+  xtest_pad <- rbind(
+    xtest,
+    model$xtrain[pad_idx, , drop = FALSE]
+  )
+
+  groups_pad <- c(
+    groups_test,
+    model$groups_train[pad_idx]
+  )
+
+
+  # Generate predictions
+  preds <- predict(
+    model$fit,
+    xtest = xtest_pad,
+    groupstest = groups_pad,
+    s = "lambda.min"
+  )$yhatpre |>
+    as.numeric()
+
+
+  # Remove padding and prevent negative AAV
+  pmax(preds[seq_len(nrow(new_data))], 0)
+}
+
+
+# Tune Pre-trained Lasso Using Temporal CV
+
+fit_aav_pt <- function(train_data, test_data,
+                       folds, features, tree_vars) {
+
+  # Evaluate every tree configuration
+  tuning_predictions <- pmap_dfr(
+    aav_pt_grid,
+    function(maxdepth, minbucket, config) {
+
+      message(
+        "Max depth: ", maxdepth,
+        " | Min bucket: ", minbucket
+      )
+
+      map2_dfr(
+        folds$splits,
+        folds$id,
+        function(split, fold_id) {
+
+          analysis_df <- analysis(split)
+          assessment_df <- assessment(split)
+
+          # Fit within analysis data
+          fold_fit <- fit_aav_pt_model(
+            train_data = analysis_df,
+            features = features,
+            tree_vars = tree_vars,
+            maxdepth = maxdepth,
+            minbucket = minbucket
+          )
+
+          # Predict assessment data
+          preds <- predict_aav_pt_model(
+            fold_fit,
+            assessment_df
+          )
+
+          tibble(
+            config = config,
+            maxdepth = maxdepth,
+            minbucket = minbucket,
+            id = fold_id,
+
+            .row = which(
+              train_data$fa_year %in% assessment_df$fa_year
+            ),
+
+            fa_year = assessment_df$fa_year,
+            aav_m = assessment_df$aav_m,
+            .pred = preds,
+            n_groups = fold_fit$n_groups
+          )
+        }
+      )
+    }
+  )
+
+
+  # ==========================================================
+  # Evaluate Tuning Configurations
+  # ==========================================================
+
+  tuning_results <- tuning_predictions |>
+    group_by(
+      config,
+      maxdepth,
+      minbucket,
+      id
+    ) |>
+    summarise(
+      rmse = rmse_vec(aav_m, .pred),
+      mae = mae_vec(aav_m, .pred),
+      n_groups = first(n_groups),
+      .groups = "drop"
+    ) |>
+    group_by(config, maxdepth, minbucket) |>
+    summarise(
+      n_folds = n(),
+      cv_rmse = mean(rmse),
+      cv_mae = mean(mae),
+      avg_groups = mean(n_groups),
+      .groups = "drop"
+    ) |>
+    filter(
+      n_folds == nrow(folds),
+      is.finite(cv_rmse)
+    ) |>
+    arrange(cv_rmse)
+
+
+  # Select best configuration
+  best_params <- tuning_results |>
+    slice_min(
+      cv_rmse,
+      n = 1,
+      with_ties = FALSE
+    )
+
+  best_config <- best_params$config
+
+
+  # Selected cross-validation predictions
+  cv_predictions <- tuning_predictions |>
+    filter(config == best_config)
+
+  cv_metrics <- best_params |>
+    select(cv_rmse, cv_mae)
+
+
+  # Fit Final Model
+
+  final_fit <- fit_aav_pt_model(
+    train_data = train_data,
+    features = features,
+    tree_vars = tree_vars,
+    maxdepth = best_params$maxdepth,
+    minbucket = best_params$minbucket
+  )
+
+
+  # Test Predictions
+
+  test_predictions <- test_data |>
+    select(player, playerid, fa_year, role, aav_m) |>
+    mutate(
+      .row = row_number(),
+
+      .pred = predict_aav_pt_model(
+        final_fit,
+        test_data
+      )
+    )
+
+  test_metrics <- aav_metrics(
+    test_predictions,
+    truth = aav_m,
+    estimate = .pred
+  )
+
+
+  list(
+    features = features,
+    tree_vars = tree_vars,
+    tuning_predictions = tuning_predictions,
+    tuning_results = tuning_results,
+    best_params = best_params,
+    cv_predictions = cv_predictions,
+    cv_metrics = cv_metrics,
+    final_fit = final_fit,
+    test_predictions = test_predictions,
+    test_metrics = test_metrics
+  )
+}
+
+
+# Hitter Pre-trained Lasso
+
+aav_hitter_pt <- fit_aav_pt(
+  aav_hitter_train,
+  aav_hitter_test,
+  aav_hitter_folds,
+  aav_hitter_features,
+  aav_hitter_tree_vars
+)
+
+
+# Pitcher Pre-trained Lasso
+
+aav_pitcher_pt <- fit_aav_pt(
+  aav_pitcher_train,
+  aav_pitcher_test,
+  aav_pitcher_folds,
+  aav_pitcher_features,
+  aav_pitcher_tree_vars
+)
+
+
+# Combine Results
+
+aav_pt_results <- list(
+  Hitter = aav_hitter_pt,
+  Pitcher = aav_pitcher_pt
+)
+
+
+# Tuning Results
+
+aav_pt_tuning_table <- imap_dfr(
+  aav_pt_results,
+  ~ mutate(
+    .x$tuning_results,
+    player_type = .y
+  )
+) |>
+  select(
+    player_type,
+    maxdepth,
+    minbucket,
+    avg_groups,
+    cv_rmse,
+    cv_mae
+  ) |>
+  arrange(player_type, cv_rmse)
+
+print(aav_pt_tuning_table, n = Inf, width = Inf)
+
+
+
+# Combine Cross-Validation Predictions
+
+aav_pt_cv_preds <- imap_dfr(
+  aav_pt_results,
+  ~ mutate(.x$cv_predictions, player_type = .y)
+)
+
+aav_pt_cv_preds <- bind_rows(
+  aav_pt_cv_preds,
+  aav_pt_cv_preds |>
+    mutate(player_type = "Overall")
+)
+
+
+# Combine Test Predictions
+
+aav_pt_test_preds <- imap_dfr(
+  aav_pt_results,
+  ~ mutate(.x$test_predictions, player_type = .y)
+)
+
+aav_pt_test_preds <- bind_rows(
+  aav_pt_test_preds,
+  aav_pt_test_preds |>
+    mutate(player_type = "Overall")
+)
+
+
+# Best Hyperparameters
+
+
+aav_pt_best <- imap_dfr(
+  aav_pt_results,
+  function(result, player_type) {
+
+    tibble(
+      player_type = player_type,
+      maxdepth = result$best_params$maxdepth,
+      minbucket = result$best_params$minbucket,
+      n_groups = result$final_fit$n_groups,
+      alphahat = result$final_fit$alphahat
+    )
+  }
+)
+
+print(aav_pt_best, n = Inf, width = Inf)
+
+
+# Model Performance Table
+
+aav_pt_table <- aav_pt_cv_preds |>
+  group_by(player_type, id) |>
+  summarise(
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  group_by(player_type) |>
+  summarise(
+    cv_rmse = mean(rmse),
+    cv_mae = mean(mae),
+    .groups = "drop"
+  ) |>
+  left_join(
+    aav_pt_test_preds |>
+      group_by(player_type) |>
+      summarise(
+        test_rmse = rmse_vec(aav_m, .pred),
+        test_mae = mae_vec(aav_m, .pred),
+        test_rsq = rsq_vec(aav_m, .pred),
+        .groups = "drop"
+      ),
+    by = "player_type"
+  ) |>
+  left_join(
+    aav_pt_best,
+    by = "player_type"
+  ) |>
+  mutate(
+    model = "Pre-trained Lasso",
+    player_type = factor(
+      player_type,
+      levels = c("Hitter", "Pitcher", "Overall")
+    )
+  ) |>
+  select(
+    player_type,
+    model,
+    maxdepth,
+    minbucket,
+    n_groups,
+    alphahat,
+    cv_rmse,
+    cv_mae,
+    test_rmse,
+    test_mae,
+    test_rsq
+  ) |>
+  arrange(player_type)
+
+print(aav_pt_table, n = Inf, width = Inf)
+
+
+# Save Results
+
+saveRDS(
+  aav_pt_results,
+  "aav_split_pt_results_final.rds"
+)
+
+
+# Visualize Learned Hitter and Pitcher Groups
+
+par(mfrow = c(1, 2))
+
+rpart.plot(
+  aav_hitter_pt$final_fit$tree,
+  main = "Hitters: Learned AAV Groups",
+  type = 2,
+  extra = 101,
+  fallen.leaves = TRUE,
+  box.palette = "Blues"
+)
+
+rpart.plot(
+  aav_pitcher_pt$final_fit$tree,
+  main = "Pitchers: Learned AAV Groups",
+  type = 2,
+  extra = 101,
+  fallen.leaves = TRUE,
+  box.palette = "Blues"
+)
+
+par(mfrow = c(1, 1))
+
+
+# Examine Hitter Groups
+
+hitter_aav_groups <- aav_hitter_train |>
+  mutate(
+    group = aav_hitter_pt$final_fit$groups_train
+  ) |>
+  group_by(group) |>
+  summarise(
+    n = n(),
+    avg_age = mean(age_fg),
+    avg_historical_war = mean(war_3yr),
+    avg_projected_war = mean(predicted_war_1),
+    avg_aav = mean(aav_m),
+    max_aav = max(aav_m),
+    .groups = "drop"
+  )
+
+print(hitter_aav_groups, n = Inf, width = Inf)
+
+
+# Examine Pitcher Groups
+
+pitcher_aav_groups <- aav_pitcher_train |>
+  mutate(
+    group = aav_pitcher_pt$final_fit$groups_train
+  ) |>
+  group_by(group) |>
+  summarise(
+    n = n(),
+    avg_age = mean(age_fg),
+    avg_historical_war = mean(war_3yr),
+    avg_projected_war = mean(predicted_war_1),
+    avg_aav = mean(aav_m),
+    max_aav = max(aav_m),
+    .groups = "drop"
+  )
+
+print(pitcher_aav_groups, n = Inf, width = Inf)
+
+
+# Compare Prediction Ranges
+
+aav_extended_test_preds <- bind_rows(
+  aav_all_test_preds |>
+    filter(model != "pt"),
+
+  aav_pt_test_preds |>
+    mutate(model = "pt")
+)
+
+aav_extended_test_preds |>
+  filter(player_type != "Overall") |>
+  group_by(player_type, model) |>
+  summarise(
+    max_actual = max(aav_m),
+    max_predicted = max(.pred),
+    .groups = "drop"
+  ) |>
+  print(n = Inf, width = Inf)
+
+
+# Evaluate High-AAV Contracts
+
+aav_extended_test_preds |>
+  filter(
+    player_type != "Overall",
+    aav_m >= 20
+  ) |>
+  group_by(player_type, model) |>
+  summarise(
+    n = n(),
+    actual_mean = mean(aav_m),
+    predicted_mean = mean(.pred),
+    bias = mean(aav_m - .pred),
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  print(n = Inf, width = Inf)
+
+
+# Calibration Across Predicted AAV Tiers
+
+aav_extended_test_preds |>
+  filter(
+    player_type != "Overall",
+    model == "pt"
+  ) |>
+  mutate(
+    aav_tier = cut(
+      .pred,
+      breaks = c(-Inf, 5, 10, 20, 30, Inf),
+      labels = c(
+        "Below $5M",
+        "$5-10M",
+        "$10-20M",
+        "$20-30M",
+        "$30M+"
+      ),
+      right = FALSE
+    )
+  ) |>
+  group_by(player_type, aav_tier) |>
+  summarise(
+    n = n(),
+    actual_mean = mean(aav_m),
+    predicted_mean = mean(.pred),
+    bias = mean(aav_m - .pred),
+    rmse = rmse_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  print(n = Inf, width = Inf)
+
+```
+
+## Stacking
+
+| Player Type | CV RMSE | CV MAE | Test RMSE | Test MAE | Test R² |
+|:------------|--------:|-------:|----------:|---------:|--------:|
+| Hitters     |    6.27 |   4.62 |      6.00 |     4.20 |   0.785 |
+| Pitchers    |    6.17 |   4.27 |      4.79 |     3.59 |   0.692 |
+| Overall     |    6.19 |   4.40 |      5.29 |     3.83 |   0.735 |
+
+: Stacked ensemble AAV prediction performance using temporal cross-validation and held-out test data. All errors are expressed in adjusted millions of dollars. R² represents squared correlation.
+
+| Player Type | Intercept | Linear | Elastic Net | XGBoost | PT Lasso |
+|:------------|----------:|-------:|------------:|--------:|---------:|
+| Hitters     |     0.193 |  0.000 |       0.495 |   0.207 |    0.357 |
+| Pitchers    |     0.607 |  0.373 |       0.000 |   0.530 |    0.146 |
+
+: Estimated coefficients for the hitter and pitcher AAV stacked ensembles.
+
+```{r}
+
+
+library(tidyverse)
+library(tidymodels)
+library(glmnet)
+
+set.seed(123)
+
+aav_stack_models <- c("lm", "enet", "xgb", "pt")
+
+aav_hitter_models <- list(
+  lm = aav_hitter_lm,
+  enet = aav_hitter_enet,
+  xgb = aav_hitter_xgb,
+  pt = aav_hitter_pt
+)
+
+aav_pitcher_models <- list(
+  lm = aav_pitcher_lm,
+  enet = aav_pitcher_enet,
+  xgb = aav_pitcher_xgb,
+  pt = aav_pitcher_pt
+)
+
+
+# Extract Out-of-Fold Predictions
+
+get_aav_stack_cv <- function(
+    models,
+    train_data,
+    assessment_year = NULL
+) {
+
+  predictions <- imap_dfr(
+    models,
+    function(result, model_name) {
+
+      if (is.null(assessment_year) || model_name == "lm") {
+
+        preds <- result$cv_predictions
+
+      } else {
+
+        # Extract predictions for all tuning configurations
+        if (model_name == "pt") {
+
+          candidates <- result$tuning_predictions |>
+            mutate(config = as.character(config))
+
+        } else {
+
+          candidates <- collect_predictions(
+            result$tune_results
+          ) |>
+            mutate(
+              config = as.character(.config),
+              fa_year = train_data$fa_year[.row]
+            )
+
+        }
+
+        candidates <- candidates |>
+          mutate(.pred = pmax(.pred, 0))
+
+        # Select parameters using previous assessment years
+        earlier_years <- 2020:(assessment_year - 1)
+
+        best_config <- candidates |>
+          filter(fa_year %in% earlier_years) |>
+          group_by(config, fa_year) |>
+          summarise(
+            rmse = rmse_vec(aav_m, .pred),
+            valid = all(is.finite(.pred)),
+            n = n(),
+            .groups = "drop"
+          ) |>
+          mutate(
+            expected_n = map_int(
+              fa_year,
+              ~ sum(train_data$fa_year == .x)
+            )
+          ) |>
+          group_by(config) |>
+          summarise(
+            cv_rmse = mean(rmse),
+            n_folds = n(),
+            complete = all(valid & n == expected_n),
+            .groups = "drop"
+          ) |>
+          filter(
+            n_folds == length(earlier_years),
+            complete,
+            is.finite(cv_rmse)
+          ) |>
+          slice_min(
+            cv_rmse,
+            n = 1,
+            with_ties = FALSE
+          ) |>
+          pull(config)
+
+        if (length(best_config) != 1) {
+          stop(
+            "No valid configuration for ",
+            model_name
+          )
+        }
+
+        preds <- candidates |>
+          filter(config == best_config)
+
+      }
+
+      preds |>
+        mutate(
+          fa_year = train_data$fa_year[.row],
+          .pred = pmax(.pred, 0)
+        ) |>
+        transmute(
+          .row,
+          fa_year,
+          aav_m,
+          model = model_name,
+          .pred
+        )
+
+    }
+  )
+
+  if (anyDuplicated(predictions[c(".row", "model")])) {
+    stop("Duplicate out-of-fold predictions.")
+  }
+
+  stack_data <- predictions |>
+    pivot_wider(
+      names_from = model,
+      values_from = .pred
+    ) |>
+    arrange(fa_year, .row)
+
+  if (
+    any(!is.finite(
+      as.matrix(stack_data[, aav_stack_models])
+    ))
+  ) {
+    stop("Missing or non-finite stacking predictions.")
+  }
+
+  stack_data
+}
+
+
+# ============================================================
+# Estimate Stacking Weights
+# ============================================================
+
+fit_aav_stack_weights <- function(data) {
+
+  x <- as.matrix(
+    data[, aav_stack_models]
+  )
+
+  y <- data$aav_m
+
+  set.seed(123)
+
+  cv.glmnet(
+    x = x,
+    y = y,
+    family = "gaussian",
+    alpha = 1,
+    lower.limits = 0,
+    nfolds = 5,
+    type.measure = "mse",
+    maxit = 1000000
+  )
+}
+
+
+# ============================================================
+# Generate Stacked Predictions
+# ============================================================
+
+predict_aav_stack <- function(model, data) {
+
+  x <- as.matrix(
+    data[, aav_stack_models]
+  )
+
+  predictions <- predict(
+    model,
+    newx = x,
+    s = "lambda.min"
+  )
+
+  pmax(as.numeric(predictions), 0)
+}
+
+
+# ============================================================
+# Fit Stacked Ensemble
+# ============================================================
+
+fit_aav_stack <- function(models, train_data) {
+
+  # Temporal cross-validation of the meta-model
+  cv_predictions <- map_dfr(
+    2022:2023,
+    function(year) {
+
+      stack_data <- get_aav_stack_cv(
+        models = models,
+        train_data = train_data,
+        assessment_year = year
+      )
+
+      meta_train <- stack_data |>
+        filter(fa_year < year)
+
+      meta_test <- stack_data |>
+        filter(fa_year == year)
+
+      stopifnot(
+        nrow(meta_test) == sum(train_data$fa_year == year)
+      )
+
+      meta_fit <- fit_aav_stack_weights(
+        meta_train
+      )
+
+      meta_test |>
+        mutate(
+          .pred = predict_aav_stack(
+            meta_fit,
+            meta_test
+          )
+        )
+
+    }
+  )
+
+
+  # Fit final meta-model using all training CV predictions
+  final_cv_data <- get_aav_stack_cv(
+    models = models,
+    train_data = train_data
+  )
+
+  final_fit <- fit_aav_stack_weights(
+    final_cv_data
+  )
+
+
+  # Combine held-out test predictions
+  test_predictions <- imap_dfr(
+    models,
+    function(result, model_name) {
+
+      result$test_predictions |>
+        select(
+          .row,
+          player,
+          playerid,
+          fa_year,
+          role,
+          aav_m,
+          .pred
+        ) |>
+        mutate(model = model_name)
+
+    }
+  ) |>
+    pivot_wider(
+      names_from = model,
+      values_from = .pred
+    ) |>
+    arrange(.row)
+
+  stopifnot(
+    !anyDuplicated(test_predictions$.row),
+    all(is.finite(
+      as.matrix(test_predictions[, aav_stack_models])
+    ))
+  )
+
+  test_predictions <- test_predictions |>
+    mutate(
+      .pred = predict_aav_stack(
+        final_fit,
+        test_predictions
+      )
+    )
+
+
+  # Extract stacking coefficients
+  coefficients <- as.matrix(
+    coef(final_fit, s = "lambda.min")
+  )
+
+  weights <- tibble(
+    term = rownames(coefficients),
+    weight = as.numeric(coefficients)
+  )
+
+  list(
+    final_fit = final_fit,
+    weights = weights,
+    cv_data = final_cv_data,
+    cv_predictions = cv_predictions,
+    test_predictions = test_predictions
+  )
+}
+
+
+# ============================================================
+# Fit Hitter and Pitcher Ensembles
+# ============================================================
+
+aav_hitter_stack <- fit_aav_stack(
+  models = aav_hitter_models,
+  train_data = aav_hitter_train
+)
+
+aav_pitcher_stack <- fit_aav_stack(
+  models = aav_pitcher_models,
+  train_data = aav_pitcher_train
+)
+
+
+# ============================================================
+# Examine Stacking Weights
+# ============================================================
+
+aav_stack_weights <- bind_rows(
+  aav_hitter_stack$weights |>
+    mutate(player_type = "Hitter"),
+
+  aav_pitcher_stack$weights |>
+    mutate(player_type = "Pitcher")
+) |>
+  pivot_wider(
+    names_from = term,
+    values_from = weight
+  ) |>
+  select(
+    player_type,
+    `(Intercept)`,
+    lm,
+    enet,
+    xgb,
+    pt
+  )
+
+print(aav_stack_weights, width = Inf)
+
+
+# ============================================================
+# Combine Matching Temporal CV Predictions
+# ============================================================
+
+aav_matching_cv_preds <- bind_rows(
+
+  aav_hitter_stack$cv_predictions |>
+    mutate(player_type = "Hitter"),
+
+  aav_pitcher_stack$cv_predictions |>
+    mutate(player_type = "Pitcher")
+
+) |>
+  rename(stack = .pred) |>
+  pivot_longer(
+    cols = all_of(c(aav_stack_models, "stack")),
+    names_to = "model",
+    values_to = ".pred"
+  )
+
+aav_matching_cv_preds <- bind_rows(
+  aav_matching_cv_preds,
+
+  aav_matching_cv_preds |>
+    mutate(player_type = "Overall")
+)
+
+
+# ============================================================
+# Cross-Validation Metrics
+# ============================================================
+
+aav_matching_cv <- aav_matching_cv_preds |>
+  group_by(player_type, model, fa_year) |>
+  summarise(
+    rmse = rmse_vec(aav_m, .pred),
+    mae = mae_vec(aav_m, .pred),
+    .groups = "drop"
+  ) |>
+  group_by(player_type, model) |>
+  summarise(
+    cv_folds = n(),
+    cv_rmse = mean(rmse),
+    cv_mae = mean(mae),
+    .groups = "drop"
+  )
+
+
+# ============================================================
+# Combine Held-Out Test Predictions
+# ============================================================
+
+aav_all_test_preds <- bind_rows(
+
+  aav_hitter_stack$test_predictions |>
+    mutate(player_type = "Hitter"),
+
+  aav_pitcher_stack$test_predictions |>
+    mutate(player_type = "Pitcher")
+
+) |>
+  rename(stack = .pred) |>
+  pivot_longer(
+    cols = all_of(c(aav_stack_models, "stack")),
+    names_to = "model",
+    values_to = ".pred"
+  )
+
+aav_all_test_preds <- bind_rows(
+  aav_all_test_preds,
+
+  aav_all_test_preds |>
+    mutate(player_type = "Overall")
+)
+
+
+# ============================================================
+# Held-Out Test Metrics
+# ============================================================
+
+aav_all_test_metrics <- aav_all_test_preds |>
+  group_by(player_type, model) |>
+  summarise(
+    test_rmse = rmse_vec(aav_m, .pred),
+    test_mae = mae_vec(aav_m, .pred),
+    test_rsq = rsq_vec(aav_m, .pred),
+    .groups = "drop"
+  )
+
+
+# ============================================================
+# Final Model Comparison
+# ============================================================
+
+aav_model_comparison <- aav_matching_cv |>
+  left_join(
+    aav_all_test_metrics,
+    by = c("player_type", "model")
+  ) |>
+  mutate(
+    player_type = factor(
+      player_type,
+      levels = c("Hitter", "Pitcher", "Overall")
+    ),
+
+    model = factor(
+      model,
+      levels = c("lm", "enet", "xgb", "pt", "stack"),
+      labels = c(
+        "Linear Regression",
+        "Elastic Net",
+        "XGBoost",
+        "Pre-trained Lasso",
+        "Stacked Ensemble"
+      )
+    )
+  ) |>
+  arrange(player_type, model)
+
+print(
+  aav_model_comparison,
+  n = Inf,
+  width = Inf
+)
+
+
+# ============================================================
+# Stacked Ensemble Performance
+# ============================================================
+
+aav_stack_table <- aav_model_comparison |>
+  filter(model == "Stacked Ensemble")
+
+print(
+  aav_stack_table,
+  n = Inf,
+  width = Inf
+)
+
+
+# ============================================================
+# Save Stacking Results
+# ============================================================
+
+saveRDS(
+  list(
+    hitter = aav_hitter_stack,
+    pitcher = aav_pitcher_stack,
+    comparison = aav_model_comparison,
+    weights = aav_stack_weights,
+    test_predictions = aav_all_test_preds
+  ),
+  "aav_split_stack_results_final.rds"
+)
+
+```
+
+## Model Comparision
+
+| Player Type | Model             |  CV RMSE |   CV MAE | Test RMSE | Test MAE |   Test R² |
+|:----------|:----------|----------:|----------:|----------:|----------:|----------:|
+| Hitter      | Linear Regression |     6.37 |     4.44 |      6.21 |     4.44 |     0.748 |
+| Hitter      | Elastic Net       |     5.98 |     4.34 |      6.46 |     4.41 |     0.767 |
+| Hitter      | XGBoost           |     6.41 |     4.51 |      6.67 |     4.28 |     0.775 |
+| Hitter      | Pre-trained Lasso | **5.72** | **4.04** |      6.57 |     4.61 |     0.743 |
+| Hitter      | Stacked Ensemble  |     6.27 |     4.62 |  **6.00** | **4.20** | **0.785** |
+| Pitcher     | Linear Regression |     5.78 |     3.97 |      4.84 |     3.69 |     0.720 |
+| Pitcher     | Elastic Net       |     5.88 |     4.08 |      4.99 |     3.76 | **0.721** |
+| Pitcher     | XGBoost           |     5.69 |     3.95 |      5.56 |     4.07 |     0.624 |
+| Pitcher     | Pre-trained Lasso | **5.46** | **3.78** |      5.28 |     3.93 |     0.688 |
+| Pitcher     | Stacked Ensemble  |     6.17 |     4.27 |  **4.79** | **3.59** |     0.692 |
+| Overall     | Linear Regression |     6.03 |     4.14 |      5.42 |     3.98 |     0.734 |
+| Overall     | Elastic Net       |     5.91 |     4.16 |      5.61 |     4.02 | **0.742** |
+| Overall     | XGBoost           |     6.00 |     4.19 |      6.02 |     4.15 |     0.693 |
+| Overall     | Pre-trained Lasso | **5.56** | **3.88** |      5.82 |     4.20 |     0.714 |
+| Overall     | Stacked Ensemble  |     6.19 |     4.40 |  **5.29** | **3.83** |     0.735 |
+
+: AAV model performance across matching temporal cross-validation folds (2022–2023) and the held-out test period (2024–2026). Errors are expressed in adjusted millions of dollars. R² represents squared correlation.
+
+```{r}
+
+
+aav_diagnostic_data <- aav_all_test_preds |>
+  filter(
+    player_type != "Overall",
+    model == "stack"
+  ) |>
+  mutate(
+    player_type = factor(
+      player_type,
+      levels = c("Hitter", "Pitcher"),
+      labels = c("Hitters", "Pitchers")
+    ),
+    residual = aav_m - .pred
+  )
+
+aav_diagnostic_theme <- theme_bw(base_size = 14) +
+  theme(
+    plot.title = element_text(size = 18),
+    plot.subtitle = element_text(size = 13),
+    strip.text = element_text(size = 12),
+    panel.grid.minor = element_blank()
+  )
+
+
+# Actual vs. Predicted AAV
+
+
+ggplot(
+  aav_diagnostic_data,
+  aes(x = aav_m, y = .pred)
+) +
+  geom_point(
+    color = "#174A7E",
+    alpha = 0.45,
+    size = 2.5
+  ) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "#A6192E",
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+  facet_wrap(~ player_type) +
+  coord_equal() +
+  scale_x_continuous(
+    labels = scales::label_dollar(suffix = "M")
+  ) +
+  scale_y_continuous(
+    labels = scales::label_dollar(suffix = "M")
+  ) +
+  labs(
+    title = "Actual vs. Predicted AAV",
+    subtitle = "Stacked model performance on held-out test data",
+    x = "Actual AAV",
+    y = "Predicted AAV"
+  ) +
+  aav_diagnostic_theme
+```
+
+# App prep
+
+```{r}
+# ============================================================
+# App Step 1: 2026 WAR Projections (stacked, refit on all known outcomes)
+# ============================================================
+
+# Every 2026 player, treated like a "2027 free agent" so we can reuse contract_war_proj()
+hitter_2026_ids <- hitter_model_data |>
+  filter(season == 2026) |>
+  transmute(playerid, fa_year = 2027, base_season = 2026)
+
+pitcher_2026_ids <- pitcher_model_data |>
+  filter(season == 2026) |>
+  transmute(playerid, fa_year = 2027, base_season = 2026)
+
+set.seed(123)
+hitter_proj_2026 <- contract_war_proj(
+  data = hitter_model_data,
+  contracts = hitter_2026_ids,
+  splits = hitter_splits,
+  lm_results = hitter_lm,
+  enet_results = hitter_enet,
+  xgb_results = hitter_xgb,
+  pt_results = hitter_pt,
+  tree_vars = hitter_tree_vars,
+  drop_cols = hitter_drop_cols
+)
+
+pitcher_proj_2026 <- contract_war_proj(
+  data = pitcher_model_data,
+  contracts = pitcher_2026_ids,
+  splits = pitcher_splits,
+  lm_results = pitcher_lm,
+  enet_results = pitcher_enet,
+  xgb_results = pitcher_xgb,
+  pt_results = pitcher_pt,
+  tree_vars = pitcher_tree_vars,
+  drop_cols = pitcher_drop_cols
+)
+
+saveRDS(list(hitters = hitter_proj_2026, pitchers = pitcher_proj_2026),
+        "war_proj_2026_stack.rds")
+
+# ---- Checks ----
+nrow(hitter_2026_ids); nrow(pitcher_2026_ids)
+hitter_proj_2026 |> count(horizon)
+pitcher_proj_2026 |> count(horizon)
+
+hitter_proj_2026 |>
+  filter(horizon == 1) |>
+  left_join(hitter_model_data |> filter(season == 2026) |> select(playerid, player_name, age, war),
+            by = "playerid") |>
+  arrange(desc(predicted_war)) |>
+  head(10)
+```
+
+```{r}
+# ============================================================
+# App Step 2: Fair AAV for 2026 Players (stacked AAV models)
+# ============================================================
+
+# ---- Projected WAR in wide format ----
+hitter_proj_wide <- hitter_proj_2026 |>
+  select(playerid, horizon, predicted_war) |>
+  pivot_wider(names_from = horizon, values_from = predicted_war,
+              names_prefix = "predicted_war_")
+
+pitcher_proj_wide <- pitcher_proj_2026 |>
+  select(playerid, horizon, predicted_war) |>
+  pivot_wider(names_from = horizon, values_from = predicted_war,
+              names_prefix = "predicted_war_")
+
+
+# ---- 2026 rows set up like contracts ("free agent after 2026") ----
+hitter_2026_rows <- hitter_model_data |>
+  filter(season == 2026) |>
+  mutate(player = player_name, fa_year = 2027, base_season = 2026,
+         years = NA_real_, aav = NA_real_, aav_adj = NA_real_,
+         age_fg = age) |>
+  left_join(hitter_proj_wide, by = "playerid")
+
+pitcher_2026_rows <- pitcher_model_data |>
+  filter(season == 2026) |>
+  mutate(player = player_name, fa_year = 2027, base_season = 2026,
+         years = NA_real_, aav = NA_real_, aav_adj = NA_real_,
+         age_fg = age) |>
+  left_join(pitcher_proj_wide, by = "playerid")
+
+
+# ---- Fill in missing 3-year averages (same function as training) ----
+hitter_2026_source <- add_aav_averages(
+  contracts = hitter_2026_rows,
+  model_data = hitter_model_data,
+  stats = hitter_aav_stats,
+  time_var = "pa",
+  arithmetic_vars = c("g", "hr", "sb", "war", "offense", "defense", "base_running")
+)
+
+pitcher_2026_source <- add_aav_averages(
+  contracts = pitcher_2026_rows,
+  model_data = pitcher_model_data,
+  stats = pitcher_aav_stats,
+  time_var = "ip",
+  arithmetic_vars = c("g", "sv", "hld", "hr", "war")
+)
+
+
+# ---- Same columns as hitter_aav_data / pitcher_aav_data ----
+hitter_2026_aav <- hitter_2026_source |>
+  transmute(
+    across(all_of(aav_vars)),
+    player_type = "Hitter",
+    role = "Hitter",
+    bats = factor(bats),
+    pa_3yr = playing_time_3yr,
+    across(all_of(position_vars)),
+    across(all_of(paste0(hitter_aav_stats, "_3yr"))),
+    aav_m = NA_real_
+  )
+
+pitcher_2026_aav <- pitcher_2026_source |>
+  transmute(
+    across(all_of(aav_vars)),
+    player_type = "Pitcher",
+    role = factor(if_else(start_share >= 0.5, "Starter", "Reliever")),
+    throws = factor(throws),
+    ip_3yr = playing_time_3yr,
+    across(all_of(paste0(pitcher_aav_stats, "_3yr"))),
+    aav_m = NA_real_
+  )
+
+
+# ---- Base model predictions -> stacked fair AAV (millions) ----
+hitter_base <- tibble(
+  lm   = predict(aav_hitter_lm$final_fit,   hitter_2026_aav)$.pred,
+  enet = predict(aav_hitter_enet$final_fit, hitter_2026_aav)$.pred,
+  xgb  = predict(aav_hitter_xgb$final_fit,  hitter_2026_aav)$.pred,
+  pt   = predict_aav_pt_model(aav_hitter_pt$final_fit, hitter_2026_aav)
+) |>
+  mutate(across(everything(), ~ pmax(.x, 0)))
+
+pitcher_base <- tibble(
+  lm   = predict(aav_pitcher_lm$final_fit,   pitcher_2026_aav)$.pred,
+  enet = predict(aav_pitcher_enet$final_fit, pitcher_2026_aav)$.pred,
+  xgb  = predict(aav_pitcher_xgb$final_fit,  pitcher_2026_aav)$.pred,
+  pt   = predict_aav_pt_model(aav_pitcher_pt$final_fit, pitcher_2026_aav)
+) |>
+  mutate(across(everything(), ~ pmax(.x, 0)))
+
+hitter_fair <- hitter_2026_aav |>
+  select(playerid, player, role, age_fg, war, predicted_war_1) |>
+  bind_cols(hitter_base) |>
+  mutate(fair_aav_m = predict_aav_stack(aav_hitter_stack$final_fit, hitter_base))
+
+pitcher_fair <- pitcher_2026_aav |>
+  select(playerid, player, role, age_fg, war, predicted_war_1) |>
+  bind_cols(pitcher_base) |>
+  mutate(fair_aav_m = predict_aav_stack(aav_pitcher_stack$final_fit, pitcher_base))
+
+fair_aav_2026 <- bind_rows(hitter_fair, pitcher_fair)
+
+
+# ---- Checks ----
+nrow(fair_aav_2026)                  # should be 929
+sum(is.na(fair_aav_2026$fair_aav_m)) # should be 0
+
+fair_aav_2026 |>
+  arrange(desc(fair_aav_m)) |>
+  select(player, role, age_fg, predicted_war_1, lm, enet, xgb, pt, fair_aav_m) |>
+  head(15)
+
+summary(fair_aav_2026$fair_aav_m)
+```
+
+```{r}
+# ============================================================
+# App Step 3: 2026 Player Table + WAR History
+# ============================================================
+
+# ---- Hitters ----
+hitters_2026 <- hitter_model_data |>
+  filter(season == 2026) |>
+  mutate(
+    type = "Hitter",
+    role = "Hitter",
+    hand = bats,
+    # Simple position group for display and the team view
+    pos_group = case_when(
+      str_detect(position, "C") ~ "C",
+      str_detect(position, "SS") ~ "SS",
+      str_detect(position, "2B") ~ "2B",
+      str_detect(position, "3B") ~ "3B",
+      str_detect(position, "OF") ~ "OF",
+      TRUE ~ "1B/DH"
+    )
+  ) |>
+  select(type, playerid, player_name, team_name, age, position, pos_group, role,
+         war, war_lag1, war_lag2, war_3yr) |>
+  left_join(hitter_proj_wide, by = "playerid")
+
+# ---- Pitchers ----
+pitchers_2026 <- pitcher_model_data |>
+  filter(season == 2026) |>
+  mutate(
+    type = "Pitcher",
+    role = if_else(start_share >= 0.5, "Starter", "Reliever"),
+    hand = throws,
+    position = role,
+    pos_group = if_else(role == "Starter", "SP", "RP")
+  ) |>
+  select(type, playerid, player_name, team_name, age, position, pos_group, role,
+         war, war_lag1, war_lag2, war_3yr) |>
+  left_join(pitcher_proj_wide, by = "playerid")
+
+# ---- Combine and add fair AAV ----
+players_2026 <- bind_rows(hitters_2026, pitchers_2026) |>
+  left_join(
+    fair_aav_2026 |>
+      mutate(type = if_else(role == "Hitter", "Hitter", "Pitcher")) |>
+      select(type, playerid, fair_aav_m),
+    by = c("type", "playerid")
+  ) |>
+  mutate(
+    war_change_1yr = predicted_war_1 - war,               # risers / decliners next season
+    war_change_3yr = predicted_war_3 - predicted_war_1    # projected trend 2027 -> 2029
+  )
+
+# ---- WAR history for the projection chart ----
+war_history <- bind_rows(
+  hitter_model_data |> mutate(type = "Hitter"),
+  pitcher_model_data |> mutate(type = "Pitcher")
+) |>
+  select(type, playerid, season, age, team_name, war)
+
+
+# ---- Checks ----
+nrow(players_2026)                              # 929
+players_2026 |> count(type, pos_group)
+sum(is.na(players_2026$fair_aav_m))             # 0
+sum(is.na(players_2026$predicted_war_1))        # 0
+players_2026 |> count(team_name) |> arrange(n) |> head(5)
+
+# Biggest projected decliners and risers for next season
+players_2026 |> arrange(war_change_1yr) |>
+  select(player_name, age, war, predicted_war_1, war_change_1yr) |> head(5)
+players_2026 |> arrange(desc(war_change_1yr)) |>
+  select(player_name, age, war, predicted_war_1, war_change_1yr) |> head(5)
+```
+
+```{r}
+# ============================================================
+# App Step 4: Contracts Table
+# ============================================================
+
+# ---- Clubs for logos ----
+club_tbl <- bind_rows(
+  hitter_contract_model |> mutate(player_type = "Hitter") |>
+    select(player_type, playerid, fa_year, old_club, new_club),
+  pitcher_contract_model |> mutate(player_type = "Pitcher") |>
+    select(player_type, playerid, fa_year, old_club, new_club)
+) |>
+  distinct(player_type, playerid, fa_year, .keep_all = TRUE)
+
+
+# ---- Out-of-sample stacked predictions (2022-2026) ----
+# CV predictions store .row = row in the training data, so look up playerid from there
+oos_hitter_cv <- aav_hitter_stack$cv_predictions |>
+  mutate(player_type = "Hitter",
+         playerid = aav_hitter_train$playerid[.row]) |>
+  select(player_type, playerid, fa_year, pred_aav_m = .pred)
+
+oos_pitcher_cv <- aav_pitcher_stack$cv_predictions |>
+  mutate(player_type = "Pitcher",
+         playerid = aav_pitcher_train$playerid[.row]) |>
+  select(player_type, playerid, fa_year, pred_aav_m = .pred)
+
+oos_test <- aav_all_test_preds |>
+  filter(model == "stack", player_type != "Overall") |>
+  select(player_type, playerid, fa_year, pred_aav_m = .pred)
+
+oos_preds <- bind_rows(oos_hitter_cv, oos_pitcher_cv, oos_test) |>
+  distinct(player_type, playerid, fa_year, .keep_all = TRUE)
+
+
+# ---- Contracts table ----
+contracts <- aav_data |>
+  mutate(role = as.character(role)) |>
+  select(player_type, player, playerid, fa_year, role, age_fg, years,
+         aav, aav_m, war, war_3yr, predicted_war_1) |>
+  left_join(club_tbl, by = c("player_type", "playerid", "fa_year")) |>
+  left_join(oos_preds, by = c("player_type", "playerid", "fa_year")) |>
+  mutate(over_under_m = aav_m - pred_aav_m)   # + = paid above model, - = below
+
+
+# ---- Checks ----
+nrow(contracts) == nrow(aav_data)           # TRUE
+sum(is.na(contracts$new_club))              # 0 or close
+contracts |> group_by(fa_year) |>
+  summarise(n = n(), has_pred = sum(!is.na(pred_aav_m)))   # preds only 2022-2026
+
+# Biggest overpays and bargains vs. the model (out-of-sample, 2026 dollars)
+contracts |> filter(!is.na(over_under_m)) |> arrange(desc(over_under_m)) |>
+  select(player, fa_year, new_club, years, aav_m, pred_aav_m, over_under_m) |> head(8)
+contracts |> filter(!is.na(over_under_m)) |> arrange(over_under_m) |>
+  select(player, fa_year, new_club, years, aav_m, pred_aav_m, over_under_m) |> head(8)
+```
+
+## 2027 FA
+
+```{r}
+# ============================================================
+# App Step 5: 2027 Free-Agent Class (signed + available)
+# ============================================================
+
+fa_2027 <- read_excel(
+  "/Users/alexlunney/Desktop/STAT 6341(Sports)/MLB-Free Agency 1991-2027.xlsx",
+  sheet = "2027", skip = 12, col_types = "text") |>
+  clean_names() |>
+  rename(age = starts_with("age")) |>          # "Age 7/1/27" -> age
+  mutate(
+    age = as.numeric(age),
+    years = as.numeric(years),
+    aav = parse_number(aav),
+    fa_year = 2027
+  ) |>
+  filter(!is.na(age)) |>                       # drops section labels and blank rows
+  mutate(
+    status = case_when(
+      new_club == "retired" ~ "Retired",
+      is.na(new_club) ~ "Available",
+      years >= 1 ~ "Signed",
+      years == 0 ~ "Minor league",
+      TRUE ~ "Other"                            # international
+    )
+  )
+
+fa_2027 |> count(status)
+
+
+# ---- Same name matching as the 2016-2026 contracts ----
+fa_2027 <- fa_2027 |>
+  filter(status %in% c("Signed", "Available")) |>
+  mutate(
+    player_match = str_replace(player, "^([^,]+),\\s*(.+)$", "\\2 \\1") |> clean_name(),
+    player_match = coalesce(unname(name_fixes[player_match]), player_match),
+    player_type  = if_else(str_detect(str_to_lower(posn), "rhp|lhp"), "Pitcher", "Hitter"),
+    base_season  = 2026
+  )
+
+fa_2027_hitters  <- match_contracts(fa_2027 |> filter(player_type == "Hitter"),  hitter_model_data)
+fa_2027_pitchers <- match_contracts(fa_2027 |> filter(player_type == "Pitcher"), pitcher_model_data)
+
+
+# ---- Add projections + fair AAV from the 2026 player table ----
+fa_class_2027 <- bind_rows(
+  fa_2027_hitters  |> mutate(type = "Hitter"),
+  fa_2027_pitchers |> mutate(type = "Pitcher")
+) |>
+  select(type, playerid, player, status, posn, age_contract, old_club, new_club,
+         years, aav, age_gap) |>
+  left_join(
+    players_2026 |>
+      select(type, playerid, player_name, team_name, pos_group, role, war, war_3yr,
+             predicted_war_1, predicted_war_2, predicted_war_3, fair_aav_m),
+    by = c("type", "playerid")
+  ) |>
+  mutate(aav_m = aav / 1e6)
+
+
+# ---- Checks ----
+fa_class_2027 |> count(status)                              # matched counts
+fa_2027 |> count(status)                                    # vs. all signed/available
+fa_class_2027 |> filter(age_gap > 1) |> select(player, age_contract, player_name)  # wrong-person matches?
+
+# Who didn't match (likely didn't reach 100 PA / 30 IP in 2026, or a name spelling)
+fa_2027 |>
+  anti_join(fa_class_2027, by = c("player", "status")) |>
+  select(player, posn, status, old_club)
+
+# Signed so far: actual vs. model
+fa_class_2027 |>
+  filter(status == "Signed") |>
+  select(player, new_club, years, aav_m, fair_aav_m, predicted_war_1) |>
+  arrange(desc(aav_m)) |>
+  head(15)
+
+# Best available by projected WAR
+fa_class_2027 |>
+  filter(status == "Available") |>
+  select(player, role, age_contract, predicted_war_1, fair_aav_m) |>
+  arrange(desc(predicted_war_1)) |>
+  head(10)
+```
+
+```{r}
+# ============================================================
+# App Step 6: Save App Data
+# ============================================================
+
+app_data <- list(
+  players_2026  = players_2026,    # projections, fair AAV, team, position (Projections, Team view, Risers)
+  war_history   = war_history,     # year-by-year WAR for the projection chart
+  contracts     = contracts,       # 2016-26 signed deals + out-of-sample preds (comps, scatter, Who overpaid?)
+  fa_class_2027 = fa_class_2027    # 2027 signed (live test) + available (Free-Agent Board)
+)
+
+saveRDS(app_data, "app_data.rds")
+
+# ---- Quick live-test summary for the presentation ----
+fa_class_2027 |>
+  filter(status == "Signed", !is.na(fair_aav_m)) |>
+  mutate(diff_m = aav_m - fair_aav_m,
+         deal_length = if_else(years <= 2, "1-2 years", "3+ years")) |>
+  group_by(deal_length) |>
+  summarise(n = n(),
+            mean_actual = mean(aav_m),
+            mean_model = mean(fair_aav_m),
+            mean_diff = mean(diff_m),
+            mae = mean(abs(diff_m)))
+```
+
+```{r}
+library(tidyverse)
+
+# Load what's already saved
+model_data <- readRDS("model_data_final.rds")
+app_data   <- readRDS("app_data.rds")
+
+# Handedness from each player's 2026 row
+hand_tbl <- bind_rows(
+  model_data$hitter_model_data |>
+    filter(season == 2026) |>
+    transmute(type = "Hitter", playerid, hand = bats),
+  model_data$pitcher_model_data |>
+    filter(season == 2026) |>
+    transmute(type = "Pitcher", playerid, hand = throws)
+)
+
+# Add it to players_2026
+app_data$players_2026 <- app_data$players_2026 |>
+  select(-any_of("hand")) |>
+  left_join(hand_tbl, by = c("type", "playerid"))
+
+
+
+saveRDS(app_data, "app_data.rds")
+```
